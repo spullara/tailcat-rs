@@ -4,6 +4,8 @@
 #[path = "../../src/protocol.rs"]
 #[allow(unused_imports)]
 mod protocol;
+#[path = "../../src/tcp_recovery.rs"]
+mod tcp_recovery;
 #[path = "../../src/wireguard/mod.rs"]
 #[allow(clippy::all, deprecated, mismatched_lifetime_syntaxes)]
 mod wireguard;
@@ -28,6 +30,7 @@ use std::{
     net::Ipv6Addr,
     rc::Rc,
 };
+use tcp_recovery::WindowWatch;
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{BinaryType, Event, MessageEvent, WebSocket};
@@ -590,6 +593,7 @@ struct Link {
     app_closed: bool,
     created: Instant,
     time_wait: Option<Instant>,
+    window: WindowWatch,
 }
 struct Engine {
     key: PrivateKey,
@@ -730,6 +734,7 @@ impl Engine {
                 app_closed: false,
                 created: Instant::now(),
                 time_wait: None,
+                window: WindowWatch::default(),
             },
         );
         Ok((handle, generation))
@@ -846,14 +851,29 @@ impl Engine {
                             app_closed: false,
                             created: Instant::now(),
                             time_wait: None,
+                            window: WindowWatch::default(),
                         },
                     );
                 }
             }
         }
+        let flow = (
+            IpEndpoint::new(ip.dst_addr().into(), tcp.dst_port),
+            IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
+        );
+        let retransmit = self
+            .links
+            .values_mut()
+            .find(|link| link.flow == flow)
+            .and_then(|link| link.window.reopened(&packet));
         // Browser service exposes only TCP, just like the Go packet filter.
         if self.device.incoming.len() < 256 {
             self.device.incoming.push_back(packet);
+            if let Some(ack) = retransmit {
+                self.device
+                    .incoming
+                    .extend(std::iter::repeat_n(ack, tcp_recovery::DUPLICATE_ACKS));
+            }
         }
     }
 

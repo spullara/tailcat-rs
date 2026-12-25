@@ -37,6 +37,9 @@ use websocket::WebSocketIo;
 
 pub type Packet = ([u8; 32], Vec<u8>);
 const MAX_PACKET: usize = 64 << 10;
+// Senders drop packets when their queue is full, so it must hold the TCP windows
+// of several connections. Packets are tunnel-sized, so this is under 3 MiB.
+const SEND_QUEUE: usize = 2048;
 const MAX_FRAME: usize = (1 << 20) + 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DERP_MAGIC: &[u8] = b"DERP\xf0\x9f\x94\x91";
@@ -105,7 +108,7 @@ async fn connect_with(mut dialer: Dialer) -> Result<DerpConnection> {
     let stream = timeout(CONNECT_TIMEOUT, open_region(&mut dialer))
         .await
         .context("DERP connection timed out")??;
-    let (outgoing, rx) = mpsc::channel(256);
+    let (outgoing, rx) = mpsc::channel(SEND_QUEUE);
     let (tx, incoming) = mpsc::channel(256);
     let task = tokio::spawn(async move {
         relay_loop(stream, dialer, rx, tx).await;
@@ -430,10 +433,12 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     if body.len() > MAX_FRAME {
         bail!("DERP frame too large: {}", body.len());
     }
-    let mut header = [kind, 0, 0, 0, 0];
-    header[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
-    writer.write_all(&header).await?;
-    writer.write_all(body).await?;
+    // One write, so that the header is not a TLS record and a segment of its own.
+    let mut frame = Vec::with_capacity(5 + body.len());
+    frame.push(kind);
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(body);
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -593,6 +598,7 @@ async fn start_relay(allow_derp_upgrade: bool) -> Result<(Region, LocalRelayGuar
             tokio::select! {
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { break; };
+                    let _ = socket.set_nodelay(true);
                     let acceptor = acceptor.clone(); let key = key.clone(); let clients = clients.clone();
                     connections.spawn(async move {
                         let result = async {
@@ -646,7 +652,7 @@ async fn local_relay_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         bail!("local DERP requires protocol version 2");
     }
     let info = seal_box(&key.0, &public, br#"{"version":2}"#)?;
-    let (tx, mut rx) = mpsc::channel::<Packet>(256);
+    let (tx, mut rx) = mpsc::channel::<Packet>(SEND_QUEUE);
     clients.lock().await.insert(public, tx.clone());
     let result = async {
         write_frame(&mut stream, 3, &info).await?;

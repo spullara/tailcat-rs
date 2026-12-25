@@ -4,6 +4,7 @@
 use crate::{
     derp,
     protocol::{self, ConnInfo, MeowInstance, PrivateKey, Region},
+    tcp_recovery::{self, WindowWatch},
     wireguard::{Tunn, TunnResult},
 };
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -77,6 +78,13 @@ const BUFFER_SIZE: usize = 256 * 1024;
 // A TCP window can arrive as a burst of encrypted UDP packets. Small socket
 // defaults drop these bursts before the actor can receive them.
 const UDP_RECEIVE_BUFFER_SIZE: usize = 512 * 1024;
+// Kernels often limit the socket buffer to less than one TCP window, so also
+// queue datagrams here while the actor works. This holds at most 4 MiB.
+const DATAGRAM_QUEUE: usize = 2048;
+const MAX_DATAGRAM: usize = 2048;
+// Packets handled between two runs of the network stack.
+const RECEIVE_BATCH: usize = 64;
+const PACKET_BUFFER: usize = 65536 + 128;
 const DIRECT_PATH_LIFETIME: Duration = Duration::from_secs(15);
 // Each stack serves a single tunnel, so old duplicates are very unlikely. Five
 // seconds still answers retransmissions of the peer's FIN.
@@ -462,6 +470,7 @@ struct Link {
     read_closed: bool,
     started: Instant,
     time_wait: Option<Instant>,
+    window: WindowWatch,
 }
 struct Peer {
     key: [u8; 32],
@@ -518,6 +527,9 @@ struct Actor {
     relay: derp::DerpConnection,
     udp: Arc<UdpSocket>,
     udp6: Option<Arc<UdpSocket>>,
+    /// Signalled when an application reads or writes a stream.
+    wakeup: Arc<Wakeup>,
+    packet_buffer: Vec<u8>,
     endpoints: Vec<SocketAddr>,
     /// Never send or accept UDP, to test relayed paths.
     relay_only: bool,
@@ -625,6 +637,8 @@ impl Actor {
             relay,
             udp,
             udp6,
+            wakeup: Arc::default(),
+            packet_buffer: vec![0; PACKET_BUFFER],
             endpoints,
             relay_only,
             // Random, so that a restarted client does not reuse the address and
@@ -691,25 +705,39 @@ impl Actor {
     async fn run(&mut self) {
         let mut interval = tokio::time::interval(Duration::from_millis(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut udp_buf = vec![0; 65536];
-        let mut udp6_buf = vec![0; 65536];
-        let udp6 = self.udp6.clone();
+        // `queue` stays here so that the channel is open without any receiver.
+        let (queue, mut datagrams) = mpsc::channel(DATAGRAM_QUEUE);
+        let mut receivers = tokio::task::JoinSet::new();
+        if !self.relay_only {
+            for socket in std::iter::once(&self.udp).chain(&self.udp6) {
+                receivers.spawn(receive_datagrams(socket.clone(), queue.clone()));
+            }
+        }
+        let mut batch = Vec::with_capacity(RECEIVE_BATCH);
+        let wakeup = self.wakeup.clone();
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => break,
                 Some(command) = self.commands.recv() => self.command(command).await,
                 packet = self.relay.incoming.recv() => {
-                    match packet { Some((key,data)) => self.incoming(key, data, None).await, None => break }
+                    let Some((key, data)) = packet else { break };
+                    self.incoming(key, data, None).await;
+                    for _ in 1..RECEIVE_BATCH {
+                        let Ok((key, data)) = self.relay.incoming.try_recv() else { break };
+                        self.incoming(key, data, None).await;
+                    }
                 }
-                packet = self.udp.recv_from(&mut udp_buf) => {
-                    if let Ok((n,source)) = packet { self.udp_packet(&udp_buf[..n],source).await; }
+                _ = datagrams.recv_many(&mut batch, RECEIVE_BATCH) => {
+                    for (data, source) in batch.drain(..) {
+                        self.udp_packet(&data, source).await;
+                    }
                 }
-                packet = async { match &udp6 {Some(socket)=>socket.recv_from(&mut udp6_buf).await,None=>std::future::pending().await} } => {
-                    if let Ok((n,source)) = packet { self.udp_packet(&udp6_buf[..n],source).await; }
-                }
+                _ = wakeup.0.notified() => {}
                 _ = interval.tick() => {}
             }
             self.tick().await;
+            // Under load some branch is always ready. Let other tasks run.
+            tokio::task::yield_now().await;
         }
     }
     async fn command(&mut self, command: Command) {
@@ -795,6 +823,7 @@ impl Actor {
                     read_closed: false,
                     started: Instant::now(),
                     time_wait: None,
+                    window: WindowWatch::default(),
                 });
                 self.advertise().await;
             }
@@ -928,7 +957,7 @@ impl Actor {
             self.disco_packet(key, &data, source).await;
             return;
         }
-        let mut buf = vec![0; 65536 + 128];
+        let mut buf = std::mem::take(&mut self.packet_buffer);
         let mut packet = data.as_slice();
         loop {
             let result = self.peers.get_mut(&key).unwrap().tunnel.decapsulate(
@@ -958,6 +987,7 @@ impl Actor {
             }
             packet = &[];
         }
+        self.packet_buffer = buf;
     }
     fn receive_ip(&mut self, packet: Vec<u8>) {
         let Ok(ip) = Ipv6Packet::new_checked(packet.as_slice()) else {
@@ -1054,6 +1084,7 @@ impl Actor {
                                     read_closed: false,
                                     started: Instant::now(),
                                     time_wait: None,
+                                    window: WindowWatch::default(),
                                 });
                             }
                         }
@@ -1063,7 +1094,17 @@ impl Actor {
                 return;
             }
         }
+        let retransmit = if ip.next_header() == IpProtocol::Tcp {
+            self.watch_window(&ip, &packet)
+        } else {
+            None
+        };
         self.device.incoming.push_back(packet);
+        if let Some(ack) = retransmit {
+            self.device
+                .incoming
+                .extend(std::iter::repeat_n(ack, tcp_recovery::DUPLICATE_ACKS));
+        }
     }
     async fn send_packet(&self, key: [u8; 32], packet: Vec<u8>) {
         if let Some(endpoint) = self.peers.get(&key).and_then(Peer::direct_endpoint)
@@ -1078,9 +1119,23 @@ impl Actor {
     async fn tick(&mut self) {
         self.expire_udp();
         let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
+        // A peer grows its congestion window for each acknowledgement, so do not
+        // answer a whole batch at once. RFC 5681 asks for one per two segments.
+        while !self.device.incoming.is_empty() {
+            for _ in 0..2 {
+                self.iface
+                    .poll_ingress_single(now, &mut self.device, &mut self.sockets);
+            }
+            self.iface
+                .poll_egress(now, &mut self.device, &mut self.sockets);
+        }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
-        self.poll_links();
+        if self.poll_links() {
+            // A link moves a limited amount at a time, so look again soon.
+            self.wakeup.0.notify_one();
+        }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        let mut buf = std::mem::take(&mut self.packet_buffer);
         while let Some(packet) = self.device.outgoing.pop_front() {
             if packet.len() < 40 {
                 continue;
@@ -1089,13 +1144,12 @@ impl Actor {
             let key = self.server.or_else(|| self.addresses.get(&target).copied());
             if let Some(key) = key
                 && let Some(peer) = self.peers.get_mut(&key)
+                && let TunnResult::WriteToNetwork(b) = peer.tunnel.encapsulate(&packet, &mut buf)
             {
-                let mut buf = vec![0; 65536 + 128];
-                if let TunnResult::WriteToNetwork(b) = peer.tunnel.encapsulate(&packet, &mut buf) {
-                    self.send_packet(key, b.to_vec()).await;
-                }
+                self.send_packet(key, b.to_vec()).await;
             }
         }
+        self.packet_buffer = buf;
         if self.last_timers.elapsed() >= Duration::from_millis(250) {
             self.last_timers = Instant::now();
             for key in self.peers.keys().copied().collect::<Vec<_>>() {
@@ -1146,8 +1200,11 @@ impl Actor {
             }
         }
     }
-    fn poll_links(&mut self) {
-        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    /// Move data between sockets and applications. Reports whether any moved.
+    fn poll_links(&mut self) -> bool {
+        let waker = std::task::Waker::from(self.wakeup.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut moved = false;
         let mut remove = Vec::new();
         for (index, link) in self.links.iter_mut().enumerate() {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
@@ -1176,28 +1233,30 @@ impl Actor {
                 socket.abort();
             }
             if socket.can_send() && !link.write_closed && link.app.is_none() {
-                let available = (socket.send_capacity() - socket.send_queue()).min(16384);
-                let mut data = vec![0; available];
-                let mut buf = ReadBuf::new(&mut data);
-                match Pin::new(&mut link.pipe).poll_read(&mut cx, &mut buf) {
-                    Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+                let read = socket.send(|space| {
+                    let mut buf = ReadBuf::new(space);
+                    let read = Pin::new(&mut link.pipe).poll_read(&mut cx, &mut buf);
+                    let length = buf.filled().len();
+                    (length, read.map_ok(|()| length))
+                });
+                match read {
+                    Ok(Poll::Ready(Ok(0))) => {
                         link.write_closed = true;
                         socket.close();
                     }
-                    Poll::Ready(Ok(())) => {
-                        let _ = socket.send_slice(buf.filled());
-                    }
-                    Poll::Ready(Err(_)) => {
-                        socket.abort();
-                    }
-                    Poll::Pending => {}
+                    Ok(Poll::Ready(Ok(_))) => moved = true,
+                    Ok(Poll::Ready(Err(_))) => socket.abort(),
+                    Ok(Poll::Pending) | Err(_) => {}
                 }
             }
             if socket.can_recv() && link.app.is_none() {
                 let _ =
                     socket.recv(
                         |data| match Pin::new(&mut link.pipe).poll_write(&mut cx, data) {
-                            Poll::Ready(Ok(n)) => (n, ()),
+                            Poll::Ready(Ok(n)) => {
+                                moved |= n > 0;
+                                (n, ())
+                            }
                             Poll::Ready(Err(_)) => {
                                 link.read_closed = true;
                                 (data.len(), ())
@@ -1232,6 +1291,7 @@ impl Actor {
             let link = self.links.swap_remove(index);
             self.sockets.remove(link.socket);
         }
+        moved
     }
     async fn advertise(&mut self) {
         self.last_advertise = Instant::now();
@@ -1426,6 +1486,19 @@ impl Actor {
         }
     }
 
+    fn watch_window(&mut self, ip: &Ipv6Packet<&[u8]>, packet: &[u8]) -> Option<Vec<u8>> {
+        let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+        let flow = (
+            IpEndpoint::new(ip.dst_addr().into(), tcp.dst_port()),
+            IpEndpoint::new(ip.src_addr().into(), tcp.src_port()),
+        );
+        self.links
+            .iter_mut()
+            .find(|link| link.flow == flow)?
+            .window
+            .reopened(packet)
+    }
+
     async fn send_udp(&self, data: &[u8], endpoint: SocketAddr) -> std::io::Result<usize> {
         if self.relay_only {
             return Err(std::io::ErrorKind::Unsupported.into());
@@ -1439,6 +1512,30 @@ impl Actor {
                 std::io::ErrorKind::AddrNotAvailable,
                 "IPv6 is unavailable",
             ))
+        }
+    }
+}
+
+/// Wakes the actor from the application side of a stream.
+#[derive(Default)]
+struct Wakeup(tokio::sync::Notify);
+impl std::task::Wake for Wakeup {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+/// Empty the socket as fast as possible, whatever the actor is doing. Drops
+/// datagrams when the queue is full, as the kernel would.
+async fn receive_datagrams(socket: Arc<UdpSocket>, queue: mpsc::Sender<(Vec<u8>, SocketAddr)>) {
+    let mut buffer = [0; MAX_DATAGRAM];
+    loop {
+        match socket.recv_from(&mut buffer).await {
+            Ok((length, source)) => {
+                let _ = queue.try_send((buffer[..length].to_vec(), source));
+            }
+            // For example an ICMP error for an earlier datagram.
+            Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
         }
     }
 }
@@ -2120,5 +2217,58 @@ mod tests {
         })
         .await
         .expect("idle client was not taken back");
+    }
+
+    /// Window scaling can shrink a nearly full receive window below data that is
+    /// already sent. The receiver rejects that data, and it must be sent again
+    /// when the window opens, even if the application writes nothing more.
+    #[tokio::test]
+    async fn data_at_the_edge_of_a_closed_window_is_sent_again() {
+        const CAPACITY: usize = 2 * BUFFER_SIZE;
+        const STREAMS: usize = 48;
+        let (region, _relay) = derp::start_local_relay().await.unwrap();
+        let (accepted, mut accepts) = mpsc::channel(STREAMS);
+        let server = Server::start(ServerConfig {
+            region: Some(region),
+            on_tcp: Some(Arc::new(move |_| {
+                let accepted = accepted.clone();
+                Some(Arc::new(move |stream| {
+                    let accepted = accepted.clone();
+                    Box::pin(async move { accepted.send(stream).await.unwrap() })
+                }))
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let client = Client::connect(&server.tailcat_addr(), None, None)
+            .await
+            .unwrap();
+        let mut transfers = tokio::task::JoinSet::new();
+        for index in 0..STREAMS {
+            let mut stream = client.dial_tcp_port(1).await.unwrap();
+            let mut host = accepts.recv().await.unwrap();
+            let length = CAPACITY - STREAMS / 2 + index;
+            transfers.spawn(async move {
+                let writer = tokio::spawn(async move {
+                    for chunk in vec![7; length].chunks(4096) {
+                        host.write_all(chunk).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                    host // Closing it would restart the retransmission timer.
+                });
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let mut received = vec![0; length];
+                tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut received))
+                    .await
+                    .unwrap_or_else(|_| panic!("{length} bytes stalled"))
+                    .unwrap();
+                assert!(received.iter().all(|byte| *byte == 7));
+                writer.await.unwrap();
+            });
+        }
+        while let Some(result) = transfers.join_next().await {
+            result.unwrap();
+        }
     }
 }

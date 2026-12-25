@@ -7,6 +7,7 @@ pub mod protocol;
 mod proxy;
 pub mod runtime;
 pub mod services;
+mod tcp_recovery;
 pub mod webdemo;
 #[allow(clippy::all, dead_code, deprecated, mismatched_lifetime_syntaxes)]
 mod wireguard;
