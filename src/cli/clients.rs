@@ -47,6 +47,7 @@ pub async fn pipe(args: &Args) -> Result<()> {
     })
     .await
     .context("Dial timed out")??;
+    let mut signals = HangupSignals::new()?;
     let (mut reader, mut writer) = tokio::io::split(&mut stream);
     let input = async {
         tokio::io::copy(&mut tokio::io::stdin(), &mut writer).await?;
@@ -59,7 +60,21 @@ pub async fn pipe(args: &Args) -> Result<()> {
     };
     // Do not exit at stdin EOF: the response and both FINs still live in the
     // userspace TCP stack, which must remain alive until delivery completes.
-    tokio::try_join!(input, output)?;
+    // OpenSSH hangs up its ProxyCommand on exit, often before our FIN is sent.
+    // Nothing would send it after this process ends, and the server would keep
+    // the connection, so close and drain. A second signal stops the wait.
+    let interrupted = tokio::select! {
+        result = async { tokio::try_join!(input, output) } => { result?; false }
+        _ = signals.recv() => true,
+    };
+    if interrupted {
+        drop(stream);
+        tokio::select! {
+            _ = client.drain_tcp(Duration::from_secs(5)) => {}
+            _ = signals.recv() => {}
+        }
+        std::process::exit(1);
+    }
     client.drain_tcp(Duration::from_secs(5)).await?;
     client.close().await;
     Ok(())
@@ -98,6 +113,41 @@ pub async fn ping(args: &Args) -> Result<()> {
     }
     client.close().await;
     Ok(())
+}
+
+struct HangupSignals {
+    #[cfg(unix)]
+    signals: [tokio::signal::unix::Signal; 3],
+}
+impl HangupSignals {
+    fn new() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                signals: [
+                    signal(SignalKind::hangup())?,
+                    signal(SignalKind::terminate())?,
+                    signal(SignalKind::interrupt())?,
+                ],
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            let [hangup, terminate, interrupt] = &mut self.signals;
+            tokio::select! {
+                _ = hangup.recv() => {}
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 pub async fn shutdown_signal() -> Result<()> {
@@ -636,19 +686,22 @@ fn ssh_command(
         .context("tailcat executable path is not UTF-8")?;
     let proxy = ssh_proxy_command(exe, &args.key, &args.derp_map_url, address, port)?;
     let mut command = std::process::Command::new(program);
-    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     command.args([
         "-o",
         "UpdateHostKeys no",
         "-o",
         "StrictHostKeyChecking no",
         "-o",
-        &format!("UserKnownHostsFile {null}"),
+        // OpenSSH treats this name specially, also on Windows.
+        "UserKnownHostsFile /dev/null",
         "-o",
         "LogLevel ERROR",
         "-o",
         &format!("ProxyCommand={proxy}"),
     ]);
+    if !args.identity_file.is_empty() {
+        command.args(["-i", &args.identity_file, "-o", "IdentitiesOnly yes"]);
+    }
     Ok(command)
 }
 
@@ -734,6 +787,27 @@ fn mode_string(mode: u32) -> String {
     value
 }
 
+/// Ping until a direct path works or the time is up, and return the last path.
+async fn find_path(client: &Client, timeout: Duration) -> Result<crate::runtime::PingResult> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        match tokio::time::timeout_at(deadline, client.disco_ping())
+            .await
+            .context("ping timed out")
+            .and_then(|result| result)
+        {
+            Ok(path) if path.endpoint.is_some() => return Ok(path),
+            Ok(path) => last = Some(path),
+            Err(error) => return last.ok_or(error),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return last.context("no ping result");
+        }
+    }
+}
+
 pub async fn perf(args: &Args) -> Result<()> {
     if args.positional.len() != 1 {
         bail!("perf requires one <tc-addr>");
@@ -775,18 +849,12 @@ pub async fn perf(args: &Args) -> Result<()> {
     let mut info = protocol::parse_addr(&address)?;
     info.expand(Some(&args.derp_map_url), false).await?;
     let client = connect(args, &address).await?;
-    let start = Instant::now();
-    let path = loop {
-        let path = client.disco_ping().await?;
-        if path.endpoint.is_some() || start.elapsed() >= args.timeout {
-            break path;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
+    let path = find_path(&client, args.timeout).await?;
     if path.endpoint.is_none() {
         if !args.via_derp {
             bail!(
-                "no direct path; refusing a throughput test through a DERP relay (use --via-derp for your own relay)"
+                "no direct path to the server after {:?}; refusing a throughput test through a DERP relay (use --via-derp for your own relay)",
+                args.timeout
             );
         }
         if info.region.iter().flat_map(|r| &r.nodes).any(|n| {

@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd --create-home --uid 65532 tailcat
 COPY --from=build /src/target/release/tailcat /usr/local/bin/tailcat
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/tailcat/
-COPY third_party/boringtun/LICENSE /usr/share/doc/tailcat/boringtun/LICENSE
+COPY src/wireguard/LICENSE /usr/share/doc/tailcat/boringtun/LICENSE
 USER 65532:65532
 ENV HOME=/home/tailcat
 WORKDIR /home/tailcat

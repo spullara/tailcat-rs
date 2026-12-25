@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::PacketData;
-use crate::noise::errors::WireGuardError;
+use super::errors::WireGuardError;
 use parking_lot::Mutex;
 use portable_atomic::{AtomicU64, Ordering};
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 
 pub struct Session {
     pub(crate) receiving_index: u32,

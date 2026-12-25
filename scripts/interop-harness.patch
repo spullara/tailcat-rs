@@ -33,7 +33,7 @@ new file mode 100644
 index 000000000..8c8f0c925
 --- /dev/null
 +++ b/cmd/tailcat/rust_binary_interop_test.go
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,228 @@
 +// Copyright (c) Tailscale Inc & contributors
 +// SPDX-License-Identifier: BSD-3-Clause
 +
@@ -85,16 +85,17 @@ index 000000000..8c8f0c925
 +				}
 +				return cmd
 +			}
-+			for _, relayOnly := range []bool{false, true} {
-+				name := "AutoPipe"
-+				if relayOnly {
-+					name = "RelayOnlyPipe"
++			for _, name := range []string{"AutoPipe", "RelayOnlyPipe", "HybridPipe"} {
++				relayOnly := name == "RelayOnlyPipe"
++				serve := []string{"serve"}
++				if name == "HybridPipe" {
++					serve = append(serve, "--hybrid")
 +				}
 +				t.Run(name, func(t *testing.T) {
 +					request, response := interopPayload(0x35), interopPayload(0xa7)
 +					port, exchange := startInteropExchange(t, request, response)
 +					addrFile := filepath.Join(t.TempDir(), "addr")
-+					serverCmd := command(pair.server, relayOnly, "serve", strconv.Itoa(int(port)))
++					serverCmd := command(pair.server, relayOnly, append(serve, strconv.Itoa(int(port)))...)
 +					serverCmd.Env = append(serverCmd.Env, "TAILCAT_ADDR_FILE="+addrFile)
 +					server := startInteropProcess(t, serverCmd)
 +					addr := server.address(t, addrFile)

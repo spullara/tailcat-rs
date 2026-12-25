@@ -230,6 +230,9 @@ pub fn parse_forward_spec(bind: &str, spec: &str) -> Result<ForwardSpec> {
     let target = remote
         .parse::<SocketAddr>()
         .map_err(|_| anyhow!("remote target {remote:?} is not a port or address:port"))?;
+    if target.port() == 0 {
+        bail!("invalid port in remote target {remote:?}");
+    }
     Ok(ForwardSpec {
         listen_addr,
         target: Some(target),
@@ -240,6 +243,9 @@ pub fn parse_forward_spec(bind: &str, spec: &str) -> Result<ForwardSpec> {
 pub fn normalize_listen(value: &str) -> String {
     if let Ok(port) = decimal_port(value, true) {
         return format!("127.0.0.1:{port}");
+    }
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return SocketAddr::new(ip, 0).to_string();
     }
     if let Some((host, port)) = value.rsplit_once(':')
         && (!host.contains(':') || (host.starts_with('[') && host.ends_with(']')))
@@ -254,6 +260,83 @@ pub struct ServeSpec {
     pub ports: BTreeSet<u16>,
     pub targets: BTreeMap<u16, String>,
     pub services: BTreeSet<String>,
+    /// The `unix:` target of all ports that nothing else serves.
+    pub catch_all: Option<String>,
+}
+
+const SOCKET_PREFIX: &str = "unix:";
+
+/// The path of a Unix-domain socket target, as in a [`ServeSpec`].
+pub fn socket_path(target: &str) -> Option<&str> {
+    target.strip_prefix(SOCKET_PREFIX)
+}
+
+fn parse_socket_target(value: &str) -> Result<Option<String>> {
+    let path = match value.strip_prefix(SOCKET_PREFIX) {
+        Some(path) => path,
+        None if value.starts_with('/') => value,
+        None => return Ok(None),
+    };
+    if path.is_empty() {
+        bail!("{value:?} has no Unix socket path");
+    }
+    Ok(Some(format!("{SOCKET_PREFIX}{path}")))
+}
+
+/// Check a socket before serving, so that a typo fails at startup rather than
+/// on each connection.
+pub fn check_socket_target(target: &str) -> Result<()> {
+    let Some(path) = socket_path(target) else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow!("{path}: no such file or directory")
+            } else {
+                anyhow!("{path}: {error}")
+            }
+        })?;
+        if !metadata.file_type().is_socket() {
+            bail!("{path} is not a Unix-domain socket");
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    bail!("{path}: Unix-domain sockets are not supported on this platform")
+}
+
+/// Whether a host name always means this machine, whatever DNS says.
+pub fn is_localhost(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+fn serve_port(value: &str) -> Result<u16> {
+    decimal_port(value, false).map_err(|_| anyhow!("{value:?} is not a valid port"))
+}
+
+fn parse_mapping(port: &str, target: &str) -> Result<(u16, String)> {
+    let parse = || {
+        let port = serve_port(port)?;
+        if let Some(socket) = parse_socket_target(target)? {
+            return Ok((port, socket));
+        }
+        if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok((port, format!("localhost:{}", serve_port(target)?)));
+        }
+        let (host, target_port) = target
+            .rsplit_once(':')
+            .filter(|(host, _)| {
+                !host.is_empty()
+                    && (!host.contains(':') || (host.starts_with('[') && host.ends_with(']')))
+            })
+            .with_context(|| format!("target {target:?} is not a port or host:port"))?;
+        Ok((port, format!("{host}:{}", serve_port(target_port)?)))
+    };
+    parse().map_err(|error: anyhow::Error| anyhow!("{error} in mapping \"{port}:{target}\""))
 }
 
 pub fn parse_serve_spec(value: &str) -> Result<ServeSpec> {
@@ -267,22 +350,20 @@ pub fn parse_serve_spec(value: &str) -> Result<ServeSpec> {
             "exec" | "perf" | "exit-node" | "ssh" | "no-auth-ssh" | "files" => {
                 spec.services.insert(part.into());
             }
+            _ if part.starts_with('/') || part.starts_with(SOCKET_PREFIX) => {
+                let target = parse_socket_target(part)?.expect("checked by the match guard");
+                if let Some(old) = &spec.catch_all {
+                    bail!(
+                        "more than one Unix socket ({} and {}) to serve all other ports; give each one a port, as in \"8022:{part}\"",
+                        old.trim_start_matches(SOCKET_PREFIX),
+                        target.trim_start_matches(SOCKET_PREFIX)
+                    );
+                }
+                spec.catch_all = Some(target);
+            }
             _ if part.contains(':') => {
                 let (port, target) = part.split_once(':').unwrap();
-                let port = decimal_port(port, false)?;
-                let target = if target.bytes().all(|b| b.is_ascii_digit()) && !target.is_empty() {
-                    format!("localhost:{}", decimal_port(target, true)?)
-                } else {
-                    let (host, p) = target
-                        .rsplit_once(':')
-                        .context("mapping target must be a port or host:port")?;
-                    if host.is_empty()
-                        || (host.contains(':') && !(host.starts_with('[') && host.ends_with(']')))
-                    {
-                        bail!("invalid mapping target");
-                    }
-                    format!("{host}:{}", decimal_port(p, false)?)
-                };
+                let (port, target) = parse_mapping(port, target)?;
                 if let Some(old) = spec.targets.insert(port, target.clone())
                     && old != target
                 {
@@ -292,10 +373,31 @@ pub fn parse_serve_spec(value: &str) -> Result<ServeSpec> {
             }
             _ => {
                 let (a, b) = part.split_once('-').unwrap_or((part, part));
-                let lo = decimal_port(a, true).with_context(|| format!("{part:?} is not a known named service or port (want all, no-auth-ssh, files, exit-node)"))?;
-                let hi = decimal_port(b, true)?;
+                if [a, b]
+                    .iter()
+                    .any(|p| p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit()))
+                {
+                    bail!(
+                        "{part:?} is not a port, port range, port mapping, Unix socket path (starting with \"/\" or \"unix:\"), or service name (all, ssh, no-auth-ssh, files, exec, exit-node, perf)"
+                    );
+                }
+                let (lo, hi) = (serve_port(a)?, serve_port(b)?);
                 spec.ports.extend(lo.min(hi)..=lo.max(hi));
             }
+        }
+    }
+    if spec.catch_all.is_some() {
+        for service in ["exec", "exit-node"] {
+            if spec.services.contains(service) {
+                bail!(
+                    "a Unix socket for all other ports can't be combined with the {service} service, which also accepts all ports"
+                );
+            }
+        }
+        if spec.ports.len() == usize::from(u16::MAX) {
+            bail!(
+                "a Unix socket for all other ports can't be combined with \"all\", which serves every port"
+            );
         }
     }
     Ok(spec)

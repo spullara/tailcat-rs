@@ -1,27 +1,24 @@
 // Copyright (c) 2019 Cloudflare, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
+use super::clock::Instant;
+use super::errors::WireGuardError;
+use super::session::Session;
+use super::x25519;
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
-use crate::noise::errors::WireGuardError;
-use crate::noise::session::Session;
-#[cfg(not(feature = "mock-instant"))]
-use crate::sleepyinstant::Instant;
-use crate::x25519;
 use aead::{Aead, Payload};
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::XChaCha20Poly1305;
-use rand_core::OsRng;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-use std::convert::TryInto;
+use ml_kem::{Decapsulate, KeyExport, ml_kem_768};
+use rand_core::{OsRng, RngCore};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use std::sync::LazyLock;
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::SystemTime;
 #[cfg(target_arch = "wasm32")]
 use web_time::SystemTime;
-
-#[cfg(feature = "mock-instant")]
-use mock_instant::Instant;
 
 pub(crate) const LABEL_MAC1: &[u8; 8] = b"mac1----";
 pub(crate) const LABEL_COOKIE: &[u8; 8] = b"cookie--";
@@ -39,6 +36,31 @@ const INITIAL_CHAIN_HASH: [u8; KEY_LEN] = [
     34, 17, 179, 97, 8, 26, 197, 102, 105, 18, 67, 219, 69, 138, 213, 50, 45, 156, 108, 102, 34,
     147, 232, 183, 14, 225, 156, 101, 186, 7, 158, 243,
 ];
+
+// The hybrid handshake adds an ML-KEM-768 exchange to IKpsk2. It is
+// interoperable with github.com/tailscale/wireguard-go.
+static HYBRID_INITIAL_CHAIN_KEY: LazyLock<[u8; KEY_LEN]> =
+    LazyLock::new(|| b2s_hash(b"Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s", &[]));
+static HYBRID_INITIAL_CHAIN_HASH: LazyLock<[u8; KEY_LEN]> = LazyLock::new(|| {
+    b2s_hash(
+        &*HYBRID_INITIAL_CHAIN_KEY,
+        b"WireGuard v1 zx2c4 Jason@zx2c4.com",
+    )
+});
+
+fn initial_state(hybrid: bool) -> ([u8; KEY_LEN], [u8; KEY_LEN]) {
+    if hybrid {
+        (*HYBRID_INITIAL_CHAIN_KEY, *HYBRID_INITIAL_CHAIN_HASH)
+    } else {
+        (INITIAL_CHAIN_KEY, INITIAL_CHAIN_HASH)
+    }
+}
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+}
 
 #[inline]
 pub(crate) fn b2s_hash(data1: &[u8], data2: &[u8]) -> [u8; 32] {
@@ -246,6 +268,8 @@ struct NoiseParams {
     sending_mac1_key: [u8; KEY_LEN],
     /// An optional preshared key
     preshared_key: Option<[u8; KEY_LEN]>,
+    /// Whether handshakes include the post-quantum key exchange
+    hybrid: bool,
 }
 
 impl std::fmt::Debug for NoiseParams {
@@ -256,7 +280,11 @@ impl std::fmt::Debug for NoiseParams {
             .field("peer_static_public", &self.peer_static_public)
             .field("static_shared", &"<redacted>")
             .field("sending_mac1_key", &self.sending_mac1_key)
-            .field("preshared_key", &self.preshared_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("hybrid", &self.hybrid)
             .finish()
     }
 }
@@ -266,6 +294,7 @@ struct HandshakeInitSentState {
     hash: [u8; KEY_LEN],
     chaining_key: [u8; KEY_LEN],
     ephemeral_private: x25519::ReusableSecret,
+    kem_private: Option<ml_kem_768::DecapsulationKey>,
     time_sent: Instant,
 }
 
@@ -292,6 +321,7 @@ enum HandshakeState {
         hash: [u8; KEY_LEN],
         chaining_key: [u8; KEY_LEN],
         peer_ephemeral_public: x25519::PublicKey,
+        peer_kem_public: Option<ml_kem_768::EncapsulationKey>,
         peer_index: u32,
     },
     /// Handshake was established too long ago (implies no handshake is in progress)
@@ -321,57 +351,6 @@ struct Cookies {
     write_cookie: Option<[u8; 16]>,
 }
 
-#[derive(Debug)]
-pub struct HalfHandshake {
-    pub peer_index: u32,
-    pub peer_static_public: [u8; 32],
-}
-
-pub fn parse_handshake_anon(
-    static_private: &x25519::StaticSecret,
-    static_public: &x25519::PublicKey,
-    packet: &HandshakeInit,
-) -> Result<HalfHandshake, WireGuardError> {
-    let peer_index = packet.sender_idx;
-    // initiator.chaining_key = HASH(CONSTRUCTION)
-    let mut chaining_key = INITIAL_CHAIN_KEY;
-    // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-    let mut hash = INITIAL_CHAIN_HASH;
-    hash = b2s_hash(&hash, static_public.as_bytes());
-    // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-    let peer_ephemeral_public = x25519::PublicKey::from(*packet.unencrypted_ephemeral);
-    // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
-    hash = b2s_hash(&hash, peer_ephemeral_public.as_bytes());
-    // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
-    // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = b2s_hmac(
-        &b2s_hmac(&chaining_key, peer_ephemeral_public.as_bytes()),
-        &[0x01],
-    );
-    // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-    let ephemeral_shared = static_private.diffie_hellman(&peer_ephemeral_public);
-    let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
-    // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = b2s_hmac(&temp, &[0x01]);
-    // key = HMAC(temp, initiator.chaining_key || 0x2)
-    let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
-
-    let mut peer_static_public = [0u8; KEY_LEN];
-    // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-    aead_chacha20_open(
-        &mut peer_static_public,
-        &key,
-        0,
-        packet.encrypted_static,
-        &hash,
-    )?;
-
-    Ok(HalfHandshake {
-        peer_index,
-        peer_static_public,
-    })
-}
-
 impl NoiseParams {
     /// New noise params struct from our secret key, peers public key, and optional preshared key
     fn new(
@@ -379,6 +358,7 @@ impl NoiseParams {
         static_public: x25519::PublicKey,
         peer_static_public: x25519::PublicKey,
         preshared_key: Option<[u8; 32]>,
+        hybrid: bool,
     ) -> NoiseParams {
         let static_shared = static_private.diffie_hellman(&peer_static_public);
 
@@ -391,23 +371,8 @@ impl NoiseParams {
             static_shared,
             sending_mac1_key: initial_sending_mac_key,
             preshared_key,
+            hybrid,
         }
-    }
-
-    /// Set a new private key
-    fn set_static_private(
-        &mut self,
-        static_private: x25519::StaticSecret,
-        static_public: x25519::PublicKey,
-    ) {
-        // Check that the public key indeed matches the private key
-        let check_key = x25519::PublicKey::from(&static_private);
-        assert_eq!(check_key.as_bytes(), static_public.as_bytes());
-
-        self.static_private = static_private;
-        self.static_public = static_public;
-
-        self.static_shared = self.static_private.diffie_hellman(&self.peer_static_public);
     }
 }
 
@@ -418,12 +383,14 @@ impl Handshake {
         peer_static_public: x25519::PublicKey,
         global_idx: u32,
         preshared_key: Option<[u8; 32]>,
+        hybrid: bool,
     ) -> Handshake {
         let params = NoiseParams::new(
             static_private,
             static_public,
             peer_static_public,
             preshared_key,
+            hybrid,
         );
 
         Handshake {
@@ -474,23 +441,17 @@ impl Handshake {
         self.next_index
     }
 
-    pub(crate) fn set_static_private(
-        &mut self,
-        private_key: x25519::StaticSecret,
-        public_key: x25519::PublicKey,
-    ) {
-        self.params.set_static_private(private_key, public_key)
-    }
-
     pub(super) fn receive_handshake_initialization<'a>(
         &mut self,
         packet: HandshakeInit,
         dst: &'a mut [u8],
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
+        if packet.encrypted_kem.is_some() != self.params.hybrid {
+            return Err(WireGuardError::InvalidPacket);
+        }
         // initiator.chaining_key = HASH(CONSTRUCTION)
-        let mut chaining_key = INITIAL_CHAIN_KEY;
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-        let mut hash = INITIAL_CHAIN_HASH;
+        let (mut chaining_key, mut hash) = initial_state(self.params.hybrid);
         hash = b2s_hash(&hash, self.params.static_public.as_bytes());
         // msg.sender_index = little_endian(initiator.sender_index)
         let peer_index = packet.sender_idx;
@@ -515,12 +476,27 @@ impl Handshake {
         // key = HMAC(temp, initiator.chaining_key || 0x2)
         let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
 
+        // msg.encrypted_kem = AEAD(key, 0, initiator.kem_public, initiator.hash)
+        let peer_kem_public = match packet.encrypted_kem {
+            Some(encrypted) => {
+                let mut encoded = [0u8; super::KEM_PUBLIC_KEY_SZ];
+                aead_chacha20_open(&mut encoded, &key, 0, encrypted, &hash)?;
+                hash = b2s_hash(&hash, encrypted);
+                Some(
+                    ml_kem_768::EncapsulationKey::new(&encoded.into())
+                        .map_err(|_| WireGuardError::WrongKey)?,
+                )
+            }
+            None => None,
+        };
+        let static_counter = u64::from(peer_kem_public.is_some());
+
         let mut peer_static_public_decrypted = [0u8; KEY_LEN];
-        // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
+        // msg.encrypted_static = AEAD(key, static_counter, initiator.static_public, initiator.hash)
         aead_chacha20_open(
             &mut peer_static_public_decrypted,
             &key,
-            0,
+            static_counter,
             packet.encrypted_static,
             &hash,
         )?;
@@ -559,6 +535,7 @@ impl Handshake {
                 chaining_key,
                 hash,
                 peer_ephemeral_public,
+                peer_kem_public,
                 peer_index,
             },
         );
@@ -576,6 +553,10 @@ impl Handshake {
             (_, HandshakeState::InitSent(s)) if s.local_index == packet.receiver_idx => (s, true),
             _ => return Err(WireGuardError::UnexpectedPacket),
         };
+
+        if packet.encrypted_kem.is_some() != state.kem_private.is_some() {
+            return Err(WireGuardError::InvalidPacket);
+        }
 
         let peer_index = packet.sender_idx;
         let local_index = state.local_index;
@@ -595,6 +576,15 @@ impl Handshake {
         let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
+        if let (Some(encrypted), Some(kem_private)) = (packet.encrypted_kem, &state.kem_private) {
+            // msg.encrypted_kem = AEAD(HMAC(temp, responder.chaining_key || 0x2), 0, kem_ciphertext, responder.hash)
+            let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+            let mut ciphertext = [0u8; super::KEM_CIPHERTEXT_SZ];
+            aead_chacha20_open(&mut ciphertext, &key, 0, encrypted, &hash)?;
+            hash = b2s_hash(&hash, encrypted);
+            let shared = kem_private.decapsulate(&ciphertext.into());
+            chaining_key = b2s_hmac(&b2s_hmac(&chaining_key, &shared), &[0x01]);
+        }
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
         let temp = b2s_hmac(
             &chaining_key,
@@ -714,22 +704,32 @@ impl Handshake {
         &mut self,
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        if dst.len() < super::HANDSHAKE_INIT_SZ {
+        let hybrid = self.params.hybrid;
+        let size = if hybrid {
+            super::HYBRID_INIT_SZ
+        } else {
+            super::HANDSHAKE_INIT_SZ
+        };
+        if dst.len() < size {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
 
         let (message_type, rest) = dst.split_at_mut(4);
         let (sender_index, rest) = rest.split_at_mut(4);
         let (unencrypted_ephemeral, rest) = rest.split_at_mut(32);
+        let (encrypted_kem, rest) = rest.split_at_mut(if hybrid {
+            super::KEM_PUBLIC_KEY_SZ + super::TAG_SZ
+        } else {
+            0
+        });
         let (encrypted_static, rest) = rest.split_at_mut(32 + 16);
         let (encrypted_timestamp, _) = rest.split_at_mut(12 + 16);
 
         let local_index = self.inc_index();
 
         // initiator.chaining_key = HASH(CONSTRUCTION)
-        let mut chaining_key = INITIAL_CHAIN_KEY;
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-        let mut hash = INITIAL_CHAIN_HASH;
+        let (mut chaining_key, mut hash) = initial_state(self.params.hybrid);
         hash = b2s_hash(&hash, self.params.peer_static_public.as_bytes());
         // initiator.ephemeral_private = DH_GENERATE()
         let ephemeral_private = x25519::ReusableSecret::random_from_rng(OsRng);
@@ -753,11 +753,19 @@ impl Handshake {
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
         let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
-        // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
+        // msg.encrypted_kem = AEAD(key, 0, initiator.kem_public, initiator.hash)
+        let kem_private = hybrid.then(|| {
+            let private = ml_kem_768::DecapsulationKey::from_seed(random_bytes::<64>().into());
+            let public = private.encapsulation_key().to_bytes();
+            aead_chacha20_seal(encrypted_kem, &key, 0, &public, &hash);
+            hash = b2s_hash(&hash, encrypted_kem);
+            private
+        });
+        // msg.encrypted_static = AEAD(key, static_counter, initiator.static_public, initiator.hash)
         aead_chacha20_seal(
             encrypted_static,
             &key,
-            0,
+            u64::from(hybrid),
             self.params.static_public.as_bytes(),
             &hash,
         );
@@ -783,38 +791,58 @@ impl Handshake {
                 chaining_key,
                 hash,
                 ephemeral_private,
+                kem_private,
                 time_sent: time_now,
             }),
         );
 
-        self.append_mac1_and_mac2(local_index, &mut dst[..super::HANDSHAKE_INIT_SZ])
+        self.append_mac1_and_mac2(local_index, &mut dst[..size])
     }
 
     fn format_handshake_response<'a>(
         &mut self,
         dst: &'a mut [u8],
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
-        if dst.len() < super::HANDSHAKE_RESP_SZ {
+        let hybrid = self.params.hybrid;
+        let size = if hybrid {
+            super::HYBRID_RESP_SZ
+        } else {
+            super::HANDSHAKE_RESP_SZ
+        };
+        if dst.len() < size {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
 
         let state = std::mem::replace(&mut self.state, HandshakeState::None);
-        let (mut chaining_key, mut hash, peer_ephemeral_public, peer_index) = match state {
-            HandshakeState::InitReceived {
-                chaining_key,
-                hash,
-                peer_ephemeral_public,
-                peer_index,
-            } => (chaining_key, hash, peer_ephemeral_public, peer_index),
-            _ => {
-                panic!("Unexpected attempt to call send_handshake_response");
-            }
-        };
+        let (mut chaining_key, mut hash, peer_ephemeral_public, peer_kem_public, peer_index) =
+            match state {
+                HandshakeState::InitReceived {
+                    chaining_key,
+                    hash,
+                    peer_ephemeral_public,
+                    peer_kem_public,
+                    peer_index,
+                } => (
+                    chaining_key,
+                    hash,
+                    peer_ephemeral_public,
+                    peer_kem_public,
+                    peer_index,
+                ),
+                _ => {
+                    panic!("Unexpected attempt to call send_handshake_response");
+                }
+            };
 
         let (message_type, rest) = dst.split_at_mut(4);
         let (sender_index, rest) = rest.split_at_mut(4);
         let (receiver_index, rest) = rest.split_at_mut(4);
         let (unencrypted_ephemeral, rest) = rest.split_at_mut(32);
+        let (encrypted_kem, rest) = rest.split_at_mut(if hybrid {
+            super::KEM_CIPHERTEXT_SZ + super::TAG_SZ
+        } else {
+            0
+        });
         let (encrypted_nothing, _) = rest.split_at_mut(16);
 
         // responder.ephemeral_private = DH_GENERATE()
@@ -841,6 +869,15 @@ impl Handshake {
         let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
+        if let Some(peer_kem_public) = peer_kem_public {
+            // msg.encrypted_kem = AEAD(HMAC(temp, responder.chaining_key || 0x2), 0, kem_ciphertext, responder.hash)
+            let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+            let (ciphertext, shared) =
+                peer_kem_public.encapsulate_deterministic(&random_bytes::<32>().into());
+            aead_chacha20_seal(encrypted_kem, &key, 0, &ciphertext, &hash);
+            hash = b2s_hash(&hash, encrypted_kem);
+            chaining_key = b2s_hmac(&b2s_hmac(&chaining_key, &shared), &[0x01]);
+        }
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
         let temp = b2s_hmac(
             &chaining_key,
@@ -878,7 +915,7 @@ impl Handshake {
         let temp2 = b2s_hmac(&temp1, &[0x01]);
         let temp3 = b2s_hmac2(&temp1, &temp2, &[0x02]);
 
-        let dst = self.append_mac1_and_mac2(local_index, &mut dst[..super::HANDSHAKE_RESP_SZ])?;
+        let dst = self.append_mac1_and_mac2(local_index, &mut dst[..size])?;
 
         Ok((dst, Session::new(local_index, peer_index, temp2, temp3)))
     }

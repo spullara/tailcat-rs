@@ -3,10 +3,10 @@
 //! in each direction, and drain waits for outstanding packets before shutdown.
 use crate::{
     derp,
-    protocol::{self, ConnInfo, PrivateKey, Region},
+    protocol::{self, ConnInfo, MeowInstance, PrivateKey, Region},
+    wireguard::{Tunn, TunnResult},
 };
 use anyhow::{Context as _, Result, anyhow, bail};
-use boringtun::noise::{Tunn, TunnResult};
 use crypto_box::{
     PublicKey as BoxPublic, SalsaBox, SecretKey as BoxSecret,
     aead::{Aead, AeadCore, OsRng},
@@ -21,7 +21,7 @@ use smoltcp::{
     },
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
@@ -36,18 +36,25 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod clients;
 mod datagram;
+use clients::{Admission, CLIENT_IDLE_TIMEOUT, DormantClient, describe_connection};
+pub use clients::{AllowClient, KeySet};
 pub use datagram::{
     AcceptedConnection, DatagramStream, Listener, UdpForwardHandler, UdpHandler, UdpPortHandler,
 };
 pub type TcpHandler =
     Arc<dyn Fn(DuplexStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
-/// Authenticated metadata available while a TCP service handler runs.
+/// Authenticated metadata available while a service handler runs.
 #[derive(Clone, Debug)]
 pub struct ConnectionInfo {
     pub peer_key: [u8; 32],
     pub remote_addr: SocketAddr,
     pub local_addr: SocketAddr,
+    /// The peer's UDP endpoint, if a direct path was in use when the connection
+    /// opened. Otherwise packets went through the relay region below.
+    pub direct_endpoint: Option<SocketAddr>,
+    pub derp_region_code: String,
 }
 tokio::task_local! { pub static CONNECTION_INFO: ConnectionInfo; }
 pub fn connection_env() -> HashMap<String, String> {
@@ -70,6 +77,10 @@ const BUFFER_SIZE: usize = 256 * 1024;
 // A TCP window can arrive as a burst of encrypted UDP packets. Small socket
 // defaults drop these bursts before the actor can receive them.
 const UDP_RECEIVE_BUFFER_SIZE: usize = 512 * 1024;
+const DIRECT_PATH_LIFETIME: Duration = Duration::from_secs(15);
+// Each stack serves a single tunnel, so old duplicates are very unlikely. Five
+// seconds still answers retransmissions of the peer's FIN.
+const TIME_WAIT: Duration = Duration::from_secs(5);
 const MAX_PEERS: usize = 1024;
 // Each stream has two TCP buffers and two bounded application buffers (1 MiB).
 // Include half-open connections in this budget so SYN floods cannot allocate GiB.
@@ -86,7 +97,12 @@ pub struct ServerConfig {
     pub region: Option<Region>,
     pub region_id: i64,
     pub derp_map_url: Option<String>,
-    pub allowed_clients: Vec<[u8; 32]>,
+    /// Which clients may connect; `None` allows all. See [`KeySet`] for a list.
+    pub allow_client: Option<AllowClient>,
+    /// Use the hybrid post-quantum (ML-KEM-768) WireGuard handshake. Clients
+    /// without support for it reject the resulting address. The pre-shared key
+    /// is reduced to its first 128 bits.
+    pub hybrid: bool,
     pub on_tcp: Option<PortHandler>,
     pub on_tcp_forward: Option<ForwardHandler>,
     pub served_tcp_ports: Option<Vec<(u16, u16)>>,
@@ -176,9 +192,16 @@ impl Server {
                     .unwrap_or_else(rand::random),
             )
         };
+        let psk = if config.hybrid {
+            psk.map(protocol::hybrid_preshared_key)
+                .filter(|k| *k != [0; 32])
+        } else {
+            psk
+        };
         config.preshared_key = psk;
         let mut info = ConnInfo {
             preshared_key: psk,
+            hybrid: config.hybrid,
             server_public: key.public(),
             server_disco_public: Some(key.disco_public()),
             region: config.region.clone().into_iter().collect(),
@@ -237,12 +260,26 @@ impl Server {
     pub async fn close(&self) {
         self.handle.close().await;
     }
-    pub async fn add_allowed_client(&self, key: [u8; 32]) -> Result<()> {
+    /// Forget a client and end its connections. Reports whether it was known.
+    /// The client can connect again if [`ServerConfig::allow_client`] admits it.
+    pub async fn disconnect_client(&self, key: [u8; 32]) -> Result<bool> {
+        let (tx, rx) = oneshot::channel();
         self.handle
             .commands
-            .send(Command::Allow(key))
+            .send(Command::Disconnect { key, result: tx })
             .await
-            .map_err(|_| anyhow!("server is closed"))
+            .map_err(|_| anyhow!("server is closed"))?;
+        rx.await.context("server closed")
+    }
+    /// The key of the connected client that uses this tunnel address.
+    pub async fn peer_key(&self, remote: IpAddr) -> Result<Option<[u8; 32]>> {
+        Ok(self
+            .status()
+            .await?
+            .peers
+            .iter()
+            .find(|peer| IpAddr::V6(peer.address) == remote)
+            .map(|peer| peer.public_key))
     }
 }
 
@@ -403,7 +440,14 @@ enum Command {
         result: oneshot::Sender<Result<PingResult>>,
     },
     Drain(oneshot::Sender<()>),
-    Allow([u8; 32]),
+    Admission {
+        key: [u8; 32],
+        admission: Option<Admission>,
+    },
+    Disconnect {
+        key: [u8; 32],
+        result: oneshot::Sender<bool>,
+    },
 }
 struct Link {
     socket: SocketHandle,
@@ -417,6 +461,7 @@ struct Link {
     write_closed: bool,
     read_closed: bool,
     started: Instant,
+    time_wait: Option<Instant>,
 }
 struct Peer {
     key: [u8; 32],
@@ -424,6 +469,17 @@ struct Peer {
     tunnel: Tunn,
     direct: Option<(SocketAddr, Instant)>,
     candidates: Vec<SocketAddr>,
+    instance: MeowInstance,
+    last_busy: Instant,
+    /// Authenticated packets seen by the last idle sweep.
+    received: u64,
+}
+impl Peer {
+    fn direct_endpoint(&self) -> Option<SocketAddr> {
+        self.direct
+            .filter(|(_, when)| when.elapsed() < DIRECT_PATH_LIFETIME)
+            .map(|(endpoint, _)| endpoint)
+    }
 }
 struct PendingPing {
     started: Instant,
@@ -440,7 +496,16 @@ struct Actor {
     config: Option<ServerConfig>,
     server: Option<[u8; 32]>,
     preshared_key: Option<[u8; 32]>,
+    hybrid: bool,
+    /// Identifies this client process to the server.
+    instance: MeowInstance,
     peers: HashMap<[u8; 32], Peer>,
+    addresses: HashMap<Ipv6Addr, [u8; 32]>,
+    dormant: HashMap<[u8; 32], DormantClient>,
+    pending_admissions: HashSet<[u8; 32]>,
+    next_peer_index: u32,
+    client_idle_timeout: Duration,
+    last_sweep: Instant,
     device: PacketDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -448,12 +513,14 @@ struct Actor {
     commands: mpsc::Receiver<Command>,
     command_tx: mpsc::Sender<Command>,
     udp_flows: HashMap<(SocketAddr, SocketAddr), datagram::UdpFlow>,
-    listeners: HashMap<(bool, u16), mpsc::Sender<AcceptedConnection>>,
+    listeners: HashMap<(bool, u16), mpsc::Sender<(AcceptedConnection, ConnectionInfo)>>,
     cancel: CancellationToken,
     relay: derp::DerpConnection,
     udp: Arc<UdpSocket>,
     udp6: Option<Arc<UdpSocket>>,
     endpoints: Vec<SocketAddr>,
+    /// Never send or accept UDP, to test relayed paths.
+    relay_only: bool,
     next_port: u16,
     start: Instant,
     last_timers: Instant,
@@ -493,8 +560,11 @@ impl Actor {
         if let Some(socket) = &udp6 {
             configure_udp_receive_buffer(socket).context("configure IPv6 UDP receive buffer")?;
         }
+        let relay_only = std::env::var("TS_DEBUG_ALWAYS_USE_DERP").is_ok_and(|value| {
+            matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
+        });
         let mut endpoints = Vec::new();
-        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        if !relay_only && let Ok(interfaces) = if_addrs::get_if_addrs() {
             for iface in interfaces {
                 let ip = iface.ip();
                 if !ip.is_unspecified()
@@ -533,7 +603,16 @@ impl Actor {
                 .as_ref()
                 .and_then(|c| c.preshared_key)
                 .or_else(|| server.as_ref().and_then(|s| s.preshared_key)),
+            hybrid: config.as_ref().is_some_and(|c| c.hybrid)
+                || server.as_ref().is_some_and(|s| s.hybrid),
+            instance: rand::random(),
             peers: HashMap::new(),
+            addresses: HashMap::new(),
+            dormant: HashMap::new(),
+            pending_admissions: HashSet::new(),
+            next_peer_index: 1,
+            client_idle_timeout: CLIENT_IDLE_TIMEOUT,
+            last_sweep: Instant::now(),
             device,
             iface,
             sockets: SocketSet::new(vec![]),
@@ -547,7 +626,10 @@ impl Actor {
             udp,
             udp6,
             endpoints,
-            next_port: 32768,
+            relay_only,
+            // Random, so that a restarted client does not reuse the address and
+            // port of a connection that the server still remembers.
+            next_port: rand::Rng::gen_range(&mut rand::thread_rng(), 32768..=u16::MAX),
             start: Instant::now(),
             last_timers: Instant::now(),
             last_advertise: Instant::now() - Duration::from_secs(60),
@@ -557,7 +639,11 @@ impl Actor {
             stun_txid: rand::random(),
         };
         if let Some(info) = server {
-            actor.add_peer(info.server_public, info.server_disco_public.unwrap());
+            actor.add_peer(
+                info.server_public,
+                info.server_disco_public.unwrap(),
+                [0; 8],
+            );
         }
         Ok((
             actor,
@@ -567,7 +653,7 @@ impl Actor {
             },
         ))
     }
-    fn add_peer(&mut self, key: [u8; 32], disco_key: [u8; 32]) {
+    fn add_peer(&mut self, key: [u8; 32], disco_key: [u8; 32], instance: MeowInstance) {
         if self.peers.contains_key(&key)
             || self.peers.len() >= MAX_PEERS
             || key == [0; 32]
@@ -575,7 +661,9 @@ impl Actor {
         {
             return;
         }
-        let index = (self.peers.len() + 1) as u32;
+        // Never reuse the index of a removed peer that may still send.
+        let index = self.next_peer_index;
+        self.next_peer_index = self.next_peer_index.wrapping_add(1);
         let tunnel = Tunn::new(
             self.key.0.into(),
             key.into(),
@@ -583,7 +671,9 @@ impl Actor {
             Some(25),
             index,
             None,
+            self.hybrid,
         );
+        self.addresses.insert(protocol::tc_addr_for_key(&key), key);
         self.peers.insert(
             key,
             Peer {
@@ -592,6 +682,9 @@ impl Actor {
                 tunnel,
                 direct: None,
                 candidates: vec![],
+                instance,
+                last_busy: Instant::now(),
+                received: 0,
             },
         );
     }
@@ -701,6 +794,7 @@ impl Actor {
                     write_closed: false,
                     read_closed: false,
                     started: Instant::now(),
+                    time_wait: None,
                 });
                 self.advertise().await;
             }
@@ -727,12 +821,14 @@ impl Actor {
                 }
             }
             Command::Drain(tx) => self.drains.push(tx),
-            Command::Allow(key) => {
-                if let Some(c) = &mut self.config
-                    && !c.allowed_clients.contains(&key)
-                {
-                    c.allowed_clients.push(key);
+            Command::Admission { key, admission } => {
+                self.pending_admissions.remove(&key);
+                if let Some(admission) = admission {
+                    self.admit(admission).await;
                 }
+            }
+            Command::Disconnect { key, result } => {
+                let _ = result.send(self.disconnect_client(&key));
             }
         }
     }
@@ -745,10 +841,7 @@ impl Actor {
                 PeerStatus {
                     public_key: peer.key,
                     address: protocol::tc_addr_for_key(&peer.key),
-                    direct_endpoint: peer
-                        .direct
-                        .filter(|(_, when)| when.elapsed() < Duration::from_secs(15))
-                        .map(|(endpoint, _)| endpoint),
+                    direct_endpoint: peer.direct_endpoint(),
                     handshake_age,
                     tx_bytes: tx_bytes as u64,
                     rx_bytes: rx_bytes as u64,
@@ -788,9 +881,11 @@ impl Actor {
                 self.send_packet(key, frame).await;
             }
         } else {
-            let mut data = b"meow\x01".to_vec();
-            data.extend_from_slice(&self.key.public());
-            data.extend_from_slice(&self.key.disco_public());
+            let data = protocol::encode_meow_ping(
+                &self.key.public(),
+                &self.key.disco_public(),
+                &self.instance,
+            );
             let _ = self.relay.outgoing.try_send((key, data));
         }
     }
@@ -799,19 +894,11 @@ impl Actor {
             if source.is_some() {
                 return;
             }
-            if let Some(config) = &self.config {
-                if data.len() >= 69
-                    && data[4] == 1
-                    && data[5..37] == key
-                    && data[37..69] != [0; 32]
-                    && (config.allowed_clients.is_empty() || config.allowed_clients.contains(&key))
+            if self.config.is_some() {
+                if let Some((node, disco_key, instance)) = protocol::parse_meow_ping(&data)
+                    && node == key
                 {
-                    let disco = data[37..69].try_into().unwrap();
-                    self.add_peer(key, disco);
-                    if self.peers.contains_key(&key) {
-                        let _ = self.relay.outgoing.try_send((key, b"meow\x02".to_vec()));
-                        self.advertise().await;
-                    }
+                    self.meow(key, disco_key, instance).await;
                 }
             } else if Some(key) == self.server && data.len() >= 5 && data[4] == 2 {
                 let mut i = 0;
@@ -830,11 +917,15 @@ impl Actor {
             }
             return;
         }
+        if self.peers.contains_key(&key) {
+            self.peer_packet(key, data, source).await;
+        } else if source.is_none() {
+            self.wake_dormant(key, data).await;
+        }
+    }
+    async fn peer_packet(&mut self, key: [u8; 32], data: Vec<u8>, source: Option<SocketAddr>) {
         if data.starts_with(DISCO_MAGIC) {
             self.disco_packet(key, &data, source).await;
-            return;
-        }
-        if !self.peers.contains_key(&key) {
             return;
         }
         let mut buf = vec![0; 65536 + 128];
@@ -933,8 +1024,9 @@ impl Actor {
                         let handler = if let Some(tx) = listener {
                             Some(Arc::new(move |stream| {
                                 let tx = tx.clone();
+                                let info = CONNECTION_INFO.get();
                                 Box::pin(async move {
-                                    let _ = tx.try_send(AcceptedConnection::Tcp(stream));
+                                    let _ = tx.try_send((AcceptedConnection::Tcp(stream), info));
                                 })
                                     as Pin<Box<dyn Future<Output = ()> + Send>>
                             }) as TcpHandler)
@@ -961,6 +1053,7 @@ impl Actor {
                                     write_closed: false,
                                     read_closed: false,
                                     started: Instant::now(),
+                                    time_wait: None,
                                 });
                             }
                         }
@@ -973,8 +1066,7 @@ impl Actor {
         self.device.incoming.push_back(packet);
     }
     async fn send_packet(&self, key: [u8; 32], packet: Vec<u8>) {
-        if let Some((endpoint, when)) = self.peers.get(&key).and_then(|p| p.direct)
-            && when.elapsed() < Duration::from_secs(15)
+        if let Some(endpoint) = self.peers.get(&key).and_then(Peer::direct_endpoint)
             && self.send_udp(&packet, endpoint).await.is_ok()
         {
             return;
@@ -994,21 +1086,12 @@ impl Actor {
                 continue;
             }
             let target = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap());
-            let key = self.server.or_else(|| {
-                self.peers
-                    .keys()
-                    .find(|k| protocol::tc_addr_for_key(k) == target)
-                    .copied()
-            });
-            if let Some(key) = key {
+            let key = self.server.or_else(|| self.addresses.get(&target).copied());
+            if let Some(key) = key
+                && let Some(peer) = self.peers.get_mut(&key)
+            {
                 let mut buf = vec![0; 65536 + 128];
-                if let TunnResult::WriteToNetwork(b) = self
-                    .peers
-                    .get_mut(&key)
-                    .unwrap()
-                    .tunnel
-                    .encapsulate(&packet, &mut buf)
-                {
+                if let TunnResult::WriteToNetwork(b) = peer.tunnel.encapsulate(&packet, &mut buf) {
                     self.send_packet(key, b.to_vec()).await;
                 }
             }
@@ -1043,6 +1126,7 @@ impl Actor {
             }
             self.probes
                 .retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(10));
+            self.sweep_idle_clients();
         }
         if self.last_advertise.elapsed() > Duration::from_secs(5) {
             self.advertise().await;
@@ -1075,21 +1159,14 @@ impl Actor {
                         socket.abort();
                     }
                 } else if let Some(handler) = link.handler.take() {
-                    let peer_key = self
-                        .peers
-                        .keys()
-                        .find(|key| {
-                            smoltcp::wire::IpAddress::from(protocol::tc_addr_for_key(key))
-                                == link.flow.1.addr
-                        })
-                        .copied()
-                        .unwrap_or_default();
-                    let context = ConnectionInfo {
-                        peer_key,
-                        local_addr: SocketAddr::new(link.flow.0.addr.into(), link.flow.0.port),
-                        remote_addr: SocketAddr::new(link.flow.1.addr.into(), link.flow.1.port),
-                    };
-                    tokio::spawn(CONNECTION_INFO.scope(context, handler(app)));
+                    let context = describe_connection(
+                        &self.addresses,
+                        &self.peers,
+                        &self.region,
+                        SocketAddr::new(link.flow.0.addr.into(), link.flow.0.port),
+                        SocketAddr::new(link.flow.1.addr.into(), link.flow.1.port),
+                    );
+                    spawn_handler(context, move || handler(app));
                 }
             }
             if link.connected.as_ref().is_some_and(|r| r.is_closed()) {
@@ -1139,7 +1216,12 @@ impl Actor {
             // The TCP close handshake can finish while received bytes are
             // still queued behind a full application pipe. Preserve them until
             // the application drains them (or drops its read side).
-            if socket.state() == State::Closed && (!socket.can_recv() || link.read_closed) {
+            if socket.state() == State::TimeWait {
+                link.time_wait.get_or_insert_with(Instant::now);
+            }
+            let finished = socket.state() == State::Closed
+                || link.time_wait.is_some_and(|t| t.elapsed() >= TIME_WAIT);
+            if finished && (!socket.can_recv() || link.read_closed) {
                 if let Some(result) = link.connected.take() {
                     let _ = result.send(Err(anyhow!("TCP connection refused or closed")));
                 }
@@ -1153,21 +1235,24 @@ impl Actor {
     }
     async fn advertise(&mut self) {
         self.last_advertise = Instant::now();
+        for key in self.peers.keys().copied().collect::<Vec<_>>() {
+            self.advertise_to(key).await;
+        }
+    }
+    async fn advertise_to(&mut self, key: [u8; 32]) {
+        let Some(peer) = self.peers.get(&key) else {
+            return;
+        };
         let mut payload = vec![3, 0];
         for endpoint in &self.endpoints {
             payload.extend_from_slice(&ip16(endpoint.ip()));
             payload.extend_from_slice(&endpoint.port().to_be_bytes());
         }
-        let keys = self.peers.keys().copied().collect::<Vec<_>>();
-        for key in keys {
-            let peer = &self.peers[&key];
-            if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &payload) {
-                let _ = self.relay.outgoing.try_send((key, packet));
-            }
-            let candidates = peer.candidates.clone();
-            for endpoint in candidates {
-                self.probe(key, endpoint).await;
-            }
+        if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &payload) {
+            let _ = self.relay.outgoing.try_send((key, packet));
+        }
+        for endpoint in peer.candidates.clone() {
+            self.probe(key, endpoint).await;
         }
     }
     async fn probe(&mut self, key: [u8; 32], endpoint: SocketAddr) {
@@ -1265,6 +1350,9 @@ impl Actor {
         }
     }
     async fn udp_packet(&mut self, data: &[u8], source: SocketAddr) {
+        if self.relay_only {
+            return;
+        }
         if data.len() >= 20
             && data[0..2] == [1, 1]
             && data[4..8] == [0x21, 0x12, 0xa4, 0x42]
@@ -1339,6 +1427,9 @@ impl Actor {
     }
 
     async fn send_udp(&self, data: &[u8], endpoint: SocketAddr) -> std::io::Result<usize> {
+        if self.relay_only {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
         if endpoint.is_ipv4() {
             self.udp.send_to(data, endpoint).await
         } else if let Some(socket) = &self.udp6 {
@@ -1350,6 +1441,14 @@ impl Actor {
             ))
         }
     }
+}
+
+/// Run a handler so that both it and the future it returns see the connection.
+fn spawn_handler<F>(info: ConnectionInfo, handler: F)
+where
+    F: FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static,
+{
+    tokio::spawn(CONNECTION_INFO.scope(info, async move { handler().await }));
 }
 
 fn usable_endpoint(endpoint: SocketAddr) -> bool {
@@ -1631,7 +1730,7 @@ mod tests {
         .await
         .unwrap();
         let peer = PrivateKey::new();
-        actor.add_peer(peer.public(), peer.disco_public());
+        actor.add_peer(peer.public(), peer.disco_public(), [0; 8]);
         actor.server = Some(peer.public());
         let (outgoing, _receiver) = mpsc::channel(1);
         outgoing.try_send((peer.public(), vec![])).unwrap();
@@ -1647,9 +1746,7 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), actor.send_ping(&mut ping))
             .await
             .expect("full relay queue stalled ping");
-        let mut meow = b"meow\x01".to_vec();
-        meow.extend_from_slice(&peer.public());
-        meow.extend_from_slice(&peer.disco_public());
+        let meow = protocol::encode_meow_ping(&peer.public(), &peer.disco_public(), &[1; 8]);
         tokio::time::timeout(
             Duration::from_millis(200),
             actor.incoming(peer.public(), meow, None),
@@ -1731,7 +1828,7 @@ mod tests {
         .await
         .unwrap();
         let peer = PrivateKey::new();
-        actor.add_peer(peer.public(), peer.disco_public());
+        actor.add_peer(peer.public(), peer.disco_public(), [0; 8]);
         let endpoint: SocketAddr = "127.0.0.1:12345".parse().unwrap();
         let txid = [42; 12];
         actor
@@ -1779,6 +1876,11 @@ mod tests {
 
     #[tokio::test]
     async fn native_transfer_preserves_half_close_and_discovers_direct_path() {
+        check_native_transfer(false).await;
+        check_native_transfer(true).await;
+    }
+
+    async fn check_native_transfer(hybrid: bool) {
         tokio::time::timeout(Duration::from_secs(30), async {
             let (region, _relay) = derp::start_local_relay().await.unwrap();
             let server = Server::start(ServerConfig {
@@ -1796,6 +1898,7 @@ mod tests {
                         }) as TcpHandler
                     })
                 })),
+                hybrid,
                 ..Default::default()
             })
             .await
@@ -1894,7 +1997,7 @@ mod tests {
         let allowed = PrivateKey::new();
         let server = Server::start(ServerConfig {
             region: Some(region),
-            allowed_clients: vec![allowed.public()],
+            allow_client: Some(KeySet::from_iter([allowed.public()]).allow_client()),
             ..Default::default()
         })
         .await
@@ -1923,5 +2026,99 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn echo_handler(port: u16) -> Option<TcpHandler> {
+        (port == 1234).then(|| {
+            Arc::new(|mut stream: DuplexStream| {
+                Box::pin(async move {
+                    let (mut reader, mut writer) = tokio::io::split(&mut stream);
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                }) as Pin<Box<dyn Future<Output = ()> + Send>>
+            }) as TcpHandler
+        })
+    }
+
+    async fn check_echo(stream: &mut DuplexStream) {
+        stream.write_all(b"hello").await.unwrap();
+        let mut reply = [0; 5];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"hello");
+    }
+
+    #[tokio::test]
+    async fn disconnected_client_needs_readmission_and_restarts_with_the_same_key() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (region, _relay) = derp::start_local_relay().await.unwrap();
+            let key = PrivateKey::new();
+            let keys = KeySet::from_iter([key.public()]);
+            let server = Server::start(ServerConfig {
+                region: Some(region),
+                allow_client: Some(keys.allow_client()),
+                on_tcp: Some(Arc::new(echo_handler)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let addr = server.tailcat_addr();
+            let connect = || Client::connect(&addr, Some(key.clone()), None);
+
+            let first = connect().await.unwrap();
+            check_echo(&mut first.dial_tcp_port(1234).await.unwrap()).await;
+            first.close().await;
+            let second = connect().await.unwrap();
+            let mut stream = second.dial_tcp_port(1234).await.unwrap();
+            check_echo(&mut stream).await;
+
+            keys.remove(&key.public());
+            assert!(server.disconnect_client(key.public()).await.unwrap());
+            assert!(!server.disconnect_client(key.public()).await.unwrap());
+            let status = server.status().await.unwrap();
+            assert!(status.peers.is_empty());
+            assert_eq!(status.active_tcp_connections, 0);
+            second.close().await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), connect())
+                    .await
+                    .is_err(),
+                "removed client was admitted again"
+            );
+            keys.add(key.public());
+            let third = connect().await.unwrap();
+            check_echo(&mut third.dial_tcp_port(1234).await.unwrap()).await;
+        })
+        .await
+        .expect("disconnection test timed out");
+    }
+
+    #[tokio::test]
+    async fn idle_client_is_set_aside_and_taken_back_when_it_sends() {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            let (region, _relay) = derp::start_local_relay().await.unwrap();
+            let key = PrivateKey::new();
+            let info = ConnInfo {
+                region: vec![region.clone()],
+                server_disco_public: Some(key.disco_public()),
+                ..ConnInfo::for_key(&key)
+            };
+            let config = ServerConfig {
+                on_tcp: Some(Arc::new(echo_handler)),
+                ..Default::default()
+            };
+            let (mut actor, server) = Actor::new(key, region, Some(config), None).await.unwrap();
+            actor.client_idle_timeout = Duration::from_secs(1);
+            tokio::spawn(async move { actor.run().await });
+            let client = Client::connect(&info.addr().unwrap(), None, None)
+                .await
+                .unwrap();
+            check_echo(&mut client.dial_tcp_port(1234).await.unwrap()).await;
+            while !server.status().await.unwrap().peers.is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            check_echo(&mut client.dial_tcp_port(1234).await.unwrap()).await;
+            assert_eq!(server.status().await.unwrap().peers.len(), 1);
+        })
+        .await
+        .expect("idle client was not taken back");
     }
 }

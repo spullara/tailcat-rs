@@ -298,19 +298,56 @@ fn listen_address_defaults() {
 
 #[test]
 fn service_sets_and_packet_filter_ranges() {
-    let spec = parse_serve_spec("80,443,8002-8000,files,exit-node,0").unwrap();
-    assert_eq!(spec.ports, BTreeSet::from([0, 80, 443, 8000, 8001, 8002]));
+    let spec = parse_serve_spec("80,443,8002-8000,files,exit-node").unwrap();
+    assert_eq!(spec.ports, BTreeSet::from([80, 443, 8000, 8001, 8002]));
     assert_eq!(
         spec.services,
         BTreeSet::from(["files".into(), "exit-node".into()])
     );
     assert_eq!(
         port_ranges(&spec.ports),
-        [(0, 0), (80, 80), (443, 443), (8000, 8002)]
+        [(80, 80), (443, 443), (8000, 8002)]
     );
     assert_eq!(parse_serve_spec("all").unwrap().ports.len(), 65535);
     for value in ["http", "65536", "80,", "80-90-100"] {
         assert!(parse_serve_spec(value).is_err());
+    }
+}
+
+#[test]
+fn serve_targets() {
+    for (spec, port, target) in [
+        ("8080:80,443", 8080, "localhost:80"),
+        ("5555:[fd7a::1]:5555", 5555, "[fd7a::1]:5555"),
+        ("5:h.lan:55,5:h.lan:55", 5, "h.lan:55"),
+        ("8022:/run/a:b.sock", 8022, "unix:/run/a:b.sock"),
+        ("8022:unix:rel.sock", 8022, "unix:rel.sock"),
+    ] {
+        assert_eq!(parse_serve_spec(spec).unwrap().targets[&port], target);
+    }
+    for spec in ["22,/run/app.sock", "22,unix:/run/app.sock"] {
+        let spec = parse_serve_spec(spec).unwrap();
+        assert_eq!(spec.catch_all.as_deref(), Some("unix:/run/app.sock"));
+        assert_eq!(spec.ports, BTreeSet::from([22]));
+    }
+    for (spec, message) in [
+        ("5555:a:1,5555:b:1", "mapped to both"),
+        ("5555:10.2.200.213", "not a port or host:port"),
+        ("5555::5555", "not a port or host:port"),
+        ("0-100", "not a valid port"),
+        ("100-0", "not a valid port"),
+        ("5555:0", "not a valid port"),
+        ("5555:h:99999", "not a valid port"),
+        ("http:h:5555", "not a valid port"),
+        ("unix:", "has no Unix socket path"),
+        ("8022:unix:", "has no Unix socket path"),
+        ("/a,/b", "more than one Unix socket"),
+        ("all,/a", "can't be combined with \"all\""),
+        ("exec,/a", "can't be combined with the exec service"),
+        ("http", "is not a port, port range"),
+    ] {
+        let error = parse_serve_spec(spec).expect_err(spec).to_string();
+        assert!(error.contains(message), "{spec}: {error}");
     }
 }
 

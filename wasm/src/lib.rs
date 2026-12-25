@@ -4,12 +4,14 @@
 #[path = "../../src/protocol.rs"]
 #[allow(unused_imports)]
 mod protocol;
+#[path = "../../src/wireguard/mod.rs"]
+#[allow(clippy::all, deprecated, mismatched_lifetime_syntaxes)]
+mod wireguard;
 
 use anyhow::{Context, Result, anyhow, bail};
-use boringtun::noise::{Tunn, TunnResult};
 use gloo_timers::future::TimeoutFuture;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
-use protocol::{ConnInfo, DerpMap, PrivateKey, Region};
+use protocol::{ConnInfo, DerpMap, MeowInstance, PrivateKey, Region};
 use serde::{Deserialize, Serialize};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
@@ -30,10 +32,12 @@ use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{BinaryType, Event, MessageEvent, WebSocket};
 use web_time::{Duration, Instant};
+use wireguard::{Tunn, TunnResult};
 
 const TCP_BUFFER: usize = 256 << 10;
 const MAX_CONNECTIONS: usize = 256;
 const MAX_PEERS: usize = 1024;
+const TIME_WAIT: Duration = Duration::from_secs(5);
 type SharedEngine = Rc<RefCell<Engine>>;
 type Frame = (u8, Vec<u8>);
 
@@ -208,7 +212,7 @@ async fn listen(options: JsValue) -> Result<JsValue> {
         saved.private,
         ci.region[0].clone(),
         None,
-        ci.preshared_key,
+        (ci.preshared_key, ci.hybrid),
         Some(callback),
     )
     .await?;
@@ -252,7 +256,7 @@ async fn dial(options: JsValue) -> Result<JsValue> {
         key,
         ci.region[0].clone(),
         Some(ci.clone()),
-        ci.preshared_key,
+        (ci.preshared_key, ci.hybrid),
         None,
     )
     .await?;
@@ -585,6 +589,7 @@ struct Link {
     notified: bool,
     app_closed: bool,
     created: Instant,
+    time_wait: Option<Instant>,
 }
 struct Engine {
     key: PrivateKey,
@@ -594,7 +599,11 @@ struct Engine {
     server: Option<[u8; 32]>,
     on_connection: Option<Function>,
     preshared_key: Option<[u8; 32]>,
+    hybrid: bool,
+    /// Identifies this page to the server.
+    instance: MeowInstance,
     peers: HashMap<[u8; 32], Peer>,
+    next_peer_index: u32,
     device: PacketDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -615,7 +624,7 @@ impl Engine {
         key: PrivateKey,
         region: Region,
         server: Option<ConnInfo>,
-        preshared_key: Option<[u8; 32]>,
+        (preshared_key, hybrid): (Option<[u8; 32]>, bool),
         on_connection: Option<Function>,
     ) -> Result<SharedEngine> {
         let ws = Ws::connect(&key, &region, server.is_none()).await?;
@@ -639,7 +648,10 @@ impl Engine {
             server: server.as_ref().map(|s| s.server_public),
             on_connection,
             preshared_key,
+            hybrid,
+            instance: rand::random(),
             peers: HashMap::new(),
+            next_peer_index: 1,
             device,
             iface,
             sockets: SocketSet::new(vec![]),
@@ -651,7 +663,8 @@ impl Engine {
             last_timers: Instant::now(),
             last_meow: Instant::now(),
             last_heartbeat: Instant::now(),
-            next_port: 32768,
+            // A reloaded page must not reuse the port of an old connection.
+            next_port: rand::Rng::gen_range(&mut rand::thread_rng(), 32768..=u16::MAX),
             next_generation: 1,
         };
         if let Some(server) = server {
@@ -673,9 +686,11 @@ impl Engine {
             key.into(),
             self.preshared_key,
             Some(25),
-            self.peers.len() as u32 + 1,
+            self.next_peer_index,
             None,
+            self.hybrid,
         );
+        self.next_peer_index += 1;
         self.peers.insert(key, Peer { disco, tunnel });
     }
 
@@ -714,6 +729,7 @@ impl Engine {
                 notified: true,
                 app_closed: false,
                 created: Instant::now(),
+                time_wait: None,
             },
         );
         Ok((handle, generation))
@@ -722,7 +738,7 @@ impl Engine {
     fn receive(&mut self, source: [u8; 32], data: &[u8]) {
         if protocol::is_meow_packet(data) {
             if self.server.is_none() {
-                if let Some((node, disco)) = protocol::parse_meow_ping(data)
+                if let Some((node, disco, _)) = protocol::parse_meow_ping(data)
                     && node == source
                 {
                     self.add_peer(source, disco);
@@ -829,6 +845,7 @@ impl Engine {
                             notified: false,
                             app_closed: false,
                             created: Instant::now(),
+                            time_wait: None,
                         },
                     );
                 }
@@ -865,7 +882,11 @@ impl Engine {
             self.last_meow = Instant::now();
             self.ws.packet(
                 &server,
-                &protocol::encode_meow_ping(&self.key.public(), &self.key.disco_public()),
+                &protocol::encode_meow_ping(
+                    &self.key.public(),
+                    &self.key.disco_public(),
+                    &self.instance,
+                ),
             );
         }
         if self.last_heartbeat.elapsed() > Duration::from_secs(30) {
@@ -924,7 +945,12 @@ impl Engine {
                 socket.abort();
                 link.app_closed = true;
             }
-            if socket.state() == State::Closed && socket.recv_queue() == 0 {
+            if socket.state() == State::TimeWait {
+                link.time_wait.get_or_insert_with(Instant::now);
+            }
+            let finished = socket.state() == State::Closed
+                || link.time_wait.is_some_and(|t| t.elapsed() >= TIME_WAIT);
+            if finished && socket.recv_queue() == 0 {
                 removed.push(*handle);
             }
         }

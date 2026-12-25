@@ -37,14 +37,16 @@ default = []
 web-tools = []
 
 [dependencies]
+aead = "0.5"
 anyhow = "1"
 axum = "0.8"
 rcgen = "0.14"
 base64 = "0.22"
-boringtun = { version = "0.7.1", default-features = false }
+blake2 = "0.10"
 bytes = "1"
 cap-std = "4"
 cap-fs-ext = "4"
+chacha20poly1305 = "0.10"
 chrono = "0.4"
 ciborium = "0.2"
 crypto_box = { version = "0.9", features = ["salsa20", "getrandom"] }
@@ -55,11 +57,18 @@ hex = "0.4"
 hickory-resolver = "0.24"
 hmac = "0.12"
 libc = "0.2"
+ml-kem = { version = "0.3.8", features = ["hazmat", "zeroize"] }
+parking_lot = "0.12"
+percent-encoding = "2"
+portable-atomic = { version = "1", features = ["fallback"] }
 portable-pty = "0.9"
 rand = "0.8"
+qrcode = { version = "0.15", default-features = false }
+rand_core = { version = "0.6", features = ["getrandom"] }
 rand10 = { package = "rand", version = "0.10" }
 if-addrs = "0.15"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+ring = "0.17"
 russh = "0.63.1"
 russh-sftp = "2.4"
 serde = { version = "1", features = ["derive"] }
@@ -71,11 +80,15 @@ tokio = { version = "1", features = ["full"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-native-certs = "0.8"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7", features = ["rt", "compat"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "2", features = ["reusable_secrets", "static_secrets"] }
 zstd = "0.13"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["time"] }
 
 [dev-dependencies]
 tempfile = "3"

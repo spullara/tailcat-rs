@@ -1,36 +1,52 @@
 use super::{
     args::Args,
     clients::shutdown_signal,
+    connlog,
     keys::{secure_write, selected_key},
-    util::{parse_serve_spec, port_ranges},
+    util::{check_socket_target, is_localhost, parse_serve_spec, port_ranges},
 };
 use crate::{
     protocol::{self, ConnInfo, PrivateKey},
-    runtime::{Server, ServerConfig, TcpHandler},
+    runtime::{KeySet, Server, ServerConfig, TcpHandler},
     services::{FileShare, SshConfig},
 };
 use anyhow::{Context, Result, bail};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncWriteExt, DuplexStream},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream},
     net::TcpStream,
     sync::Notify,
 };
+
+trait LocalStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> LocalStream for T {}
+
+/// Connect to a `host:port` or `unix:path` serve target.
+async fn connect_target(target: &str) -> Result<Box<dyn LocalStream>> {
+    #[cfg(unix)]
+    if let Some(path) = super::util::socket_path(target) {
+        return Ok(Box::new(tokio::net::UnixStream::connect(path).await?));
+    }
+    if let Some((host, port)) = target.rsplit_once(':')
+        && is_localhost(host)
+    {
+        let port = port.parse::<u16>()?;
+        return Ok(Box::new(
+            match TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).await {
+                Ok(stream) => stream,
+                Err(_) => TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?,
+            },
+        ));
+    }
+    Ok(Box::new(TcpStream::connect(target).await?))
+}
 
 fn forwarding_handler(destination: String, verbose: bool) -> TcpHandler {
     Arc::new(move |mut remote: DuplexStream| {
         let destination = destination.clone();
         Box::pin(async move {
             let result: Result<()> = async {
-                let mut local = if let Some(port) = destination.strip_prefix("localhost:") {
-                    let port = port.parse::<u16>()?;
-                    match TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).await {
-                        Ok(stream) => stream,
-                        Err(_) => TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?,
-                    }
-                } else {
-                    TcpStream::connect(&destination).await?
-                };
+                let mut local = connect_target(&destination).await?;
                 tokio::io::copy_bidirectional(&mut remote, &mut local).await?;
                 Ok(())
             }
@@ -89,6 +105,9 @@ pub async fn serve(args: &Args) -> Result<()> {
         value = args.positional.join(",");
     }
     let mut spec = parse_serve_spec(&value).context("invalid port or service to serve")?;
+    for target in spec.targets.values().chain(&spec.catch_all) {
+        check_socket_target(target).context("invalid Unix socket to serve")?;
+    }
     if !files_value.is_empty() {
         spec.services.insert("files".into());
     }
@@ -97,6 +116,11 @@ pub async fn serve(args: &Args) -> Result<()> {
         && !spec.services.contains("ssh")
         && !spec.services.contains("no-auth-ssh")
     {
+        if spec.catch_all.is_some() {
+            bail!(
+                "a Unix socket for all other ports can't be combined with a command after --, which also accepts all ports"
+            );
+        }
         spec.services.insert("exec".into());
     }
     if spec.services.contains("perf") && spec.ports.contains(&crate::perf::PORT) {
@@ -123,7 +147,11 @@ pub async fn serve(args: &Args) -> Result<()> {
     for (port, target) in &spec.targets {
         eprintln!("# Proxying port {port} to {target}");
     }
-    let one_shot = spec.ports.is_empty() && spec.services.is_empty();
+    if let Some(target) = &spec.catch_all {
+        eprintln!("# Proxying all other ports to {target}");
+    }
+    let catch_all = spec.catch_all.clone();
+    let one_shot = spec.ports.is_empty() && spec.services.is_empty() && catch_all.is_none();
     let exit_node = spec.services.contains("exit-node");
     let files = if spec.services.contains("files") {
         Some(FileShare::parse(if files_value.is_empty() {
@@ -185,12 +213,12 @@ pub async fn serve(args: &Args) -> Result<()> {
     } else {
         None
     };
-    let mut allowed = vec![];
+    let mut allow_client = None;
     if !args.allow.is_empty() {
+        let allowed = KeySet::default();
         for value in args.allow.split(',') {
             if value == "none" {
-                allowed.push([0; 32]);
-                continue;
+                continue; // An empty set allows nobody.
             }
             let bytes = hex::decode(
                 value
@@ -198,12 +226,16 @@ pub async fn serve(args: &Args) -> Result<()> {
                     .context("--allow keys must begin with nodekey:")?,
             )
             .with_context(|| format!("invalid key {value:?} in --allow"))?;
-            allowed.push(
+            allowed.add(
                 bytes
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("invalid key length in --allow"))?,
             );
         }
+        allow_client = Some(allowed.allow_client());
+    }
+    if args.log {
+        allow_client = Some(connlog::wrap_allow(allow_client));
     }
     let saved = selected_key(args, true)?;
     let (key, info, saved_identity) = match saved {
@@ -214,6 +246,7 @@ pub async fn serve(args: &Args) -> Result<()> {
                 server_public: [0; 32],
                 server_disco_public: None,
                 preshared_key: None,
+                hybrid: false,
                 region: vec![],
                 region_id: -1,
             },
@@ -226,7 +259,12 @@ pub async fn serve(args: &Args) -> Result<()> {
         bail!("key file has no WireGuard pre-shared key");
     }
     let psk = if use_psk {
-        Some(info.preshared_key.unwrap_or_else(rand::random))
+        let psk = info.preshared_key.unwrap_or_else(rand::random);
+        Some(if args.hybrid {
+            protocol::hybrid_preshared_key(psk)
+        } else {
+            psk
+        })
     } else {
         None
     };
@@ -260,7 +298,7 @@ pub async fn serve(args: &Args) -> Result<()> {
     if spec.services.contains("perf") {
         ports.insert(crate::perf::PORT);
     }
-    let served_tcp_ports = if one_shot || exit_node || exec_service {
+    let served_tcp_ports = if one_shot || exit_node || exec_service || catch_all.is_some() {
         None
     } else {
         Some(port_ranges(&ports))
@@ -273,17 +311,23 @@ pub async fn serve(args: &Args) -> Result<()> {
     let done = Arc::new(Notify::new());
     let handler_done = done.clone();
     let verbose = args.verbose;
-    let on_tcp = Arc::new(move |port: u16| -> Option<TcpHandler> {
+    let log = args.log;
+    let ssh_service = ["ssh", "no-auth-ssh", "files"]
+        .into_iter()
+        .filter(|name| spec.services.contains(*name))
+        .collect::<Vec<_>>()
+        .join("+");
+    let serve_tcp = move |port: u16| -> Option<(TcpHandler, String)> {
         if port == crate::perf::PORT
             && let Some(perf) = &perf
         {
-            return Some(perf.tcp());
+            return Some((perf.tcp(), "perf".into()));
         }
         if port == 22
             && let Some(config) = &ssh
         {
             let config = config.clone();
-            return Some(Arc::new(move |stream| {
+            let handler: TcpHandler = Arc::new(move |stream| {
                 let config = config.clone();
                 Box::pin(async move {
                     if let Err(err) = crate::services::serve_ssh(stream, config).await
@@ -292,12 +336,13 @@ pub async fn serve(args: &Args) -> Result<()> {
                         eprintln!("SSH: {err:#}");
                     }
                 })
-            }));
+            });
+            return Some((handler, ssh_service.clone()));
         }
 
         if one_shot {
             let done = handler_done.clone();
-            return Some(Arc::new(move |mut stream| {
+            let handler: TcpHandler = Arc::new(move |mut stream| {
                 let done = done.clone();
                 Box::pin(async move {
                     let mut stdout = tokio::io::stdout();
@@ -310,29 +355,53 @@ pub async fn serve(args: &Args) -> Result<()> {
                     drop(stream);
                     done.notify_one();
                 })
-            }));
+            });
+            return Some((handler, "stdout".into()));
         }
+        let local = || format!("localhost:{port}");
         if spec.ports.contains(&port) {
-            Some(forwarding_handler(
-                spec.targets
-                    .get(&port)
-                    .cloned()
-                    .unwrap_or_else(|| format!("localhost:{port}")),
-                verbose,
-            ))
+            let target = spec.targets.get(&port).cloned().unwrap_or_else(local);
+            Some((forwarding_handler(target, verbose), "forward".into()))
         } else if exec_service {
-            Some(crate::services::exec_handler(exec_args.clone()))
+            Some((
+                crate::services::exec_handler(exec_args.clone()),
+                "exec".into(),
+            ))
+        } else if let Some(target) = &catch_all {
+            Some((
+                forwarding_handler(target.clone(), verbose),
+                "forward".into(),
+            ))
         } else if exit_node {
-            Some(forwarding_handler(format!("localhost:{port}"), verbose))
+            Some((forwarding_handler(local(), verbose), "exit-node".into()))
         } else {
             None
         }
+    };
+    let on_tcp = Arc::new(move |port: u16| -> Option<TcpHandler> {
+        let served = serve_tcp(port);
+        if !log {
+            return served.map(|(handler, _)| handler);
+        }
+        match served {
+            Some((handler, service)) => {
+                connlog::wrap_tcp(&format!("port={port} service={service}"), Some(handler))
+            }
+            None => connlog::wrap_tcp(&format!("port={port}"), None),
+        }
     });
     let on_tcp_forward = if exit_node {
-        Some(
-            Arc::new(move |target| Some(forwarding_handler(format!("{target}"), verbose)))
-                as Arc<dyn Fn(std::net::SocketAddr) -> Option<TcpHandler> + Send + Sync>,
-        )
+        Some(Arc::new(move |target: std::net::SocketAddr| {
+            let handler = Some(forwarding_handler(target.to_string(), verbose));
+            if log {
+                connlog::wrap_tcp(&format!("forward={target}"), handler)
+            } else {
+                handler
+            }
+        })
+            as Arc<
+                dyn Fn(std::net::SocketAddr) -> Option<TcpHandler> + Send + Sync,
+            >)
     } else {
         None
     };
@@ -347,17 +416,30 @@ pub async fn serve(args: &Args) -> Result<()> {
             .or_else(|| info.region.first().cloned()),
         region_id: info.region_id,
         derp_map_url: Some(args.derp_map_url.clone()),
-        allowed_clients: allowed,
+        allow_client,
+        hybrid: args.hybrid,
         on_tcp: Some(on_tcp),
         on_tcp_forward,
         served_tcp_ports,
         on_udp: perf_udp.map(|perf| {
-            Arc::new(move |port| (port == crate::perf::PORT).then(|| perf.udp()))
-                as crate::runtime::UdpPortHandler
+            Arc::new(move |port| {
+                let handler = (port == crate::perf::PORT).then(|| perf.udp());
+                if log {
+                    connlog::wrap_udp(&format!("port={port} service=perf"), handler)
+                } else {
+                    handler
+                }
+            }) as crate::runtime::UdpPortHandler
         }),
         on_udp_forward: exit_node.then(|| {
-            Arc::new(|target| Some(udp_forwarding_handler(target)))
-                as crate::runtime::UdpForwardHandler
+            Arc::new(move |target: std::net::SocketAddr| {
+                let handler = Some(udp_forwarding_handler(target));
+                if log {
+                    connlog::wrap_udp(&format!("forward={target}"), handler)
+                } else {
+                    handler
+                }
+            }) as crate::runtime::UdpForwardHandler
         }),
         ..Default::default()
     })
@@ -376,6 +458,7 @@ pub async fn serve(args: &Args) -> Result<()> {
         }
         ConnInfo {
             preshared_key: psk,
+            hybrid: args.hybrid,
             server_public: server.public_key(),
             server_disco_public: Some(disco),
             region: vec![region],
@@ -384,6 +467,7 @@ pub async fn serve(args: &Args) -> Result<()> {
     } else {
         ConnInfo {
             preshared_key: psk,
+            hybrid: args.hybrid,
             server_public: server.public_key(),
             server_disco_public: Some(disco),
             region: vec![],
@@ -402,6 +486,9 @@ pub async fn serve(args: &Args) -> Result<()> {
         );
     } else {
         eprintln!("# 🐈 Server listening with new address: {address}");
+    }
+    if args.qr {
+        eprint!("{}", super::qr::render(&address)?);
     }
     if args.json {
         println!("{}", serde_json::json!({"listenAddr":address}));

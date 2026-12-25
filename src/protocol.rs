@@ -23,6 +23,9 @@ use std::{
 
 pub const DEFAULT_DERP_MAP_URL: &str = "https://tailcat.dev/derpmap.json";
 pub const DISCO_MAGIC: &[u8] = b"TS\xf0\x9f\x92\xac";
+/// Length of the pre-shared key in a hybrid address. The post-quantum key
+/// exchange does not depend on it, so it only has to keep strangers out.
+const HYBRID_PSK_LEN: usize = 16;
 const MAX_ADDRESS_BYTES: usize = 1 << 20;
 
 /// A Curve25519 node identity. Debug output deliberately excludes secret bytes.
@@ -144,6 +147,31 @@ fn deserialize_psk<'de, D: Deserializer<'de>>(
         .transpose()
         .map(|key| key.filter(|k| *k != [0; 32]))
 }
+/// Reduce a pre-shared key to the part that a hybrid address carries.
+pub fn hybrid_preshared_key(mut key: [u8; 32]) -> [u8; 32] {
+    key[HYBRID_PSK_LEN..].fill(0);
+    key
+}
+fn deserialize_or_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+fn deserialize_nodes<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Node>, D::Error> {
+    let nodes: Vec<Option<Node>> = deserialize_or_default(d)?;
+    Ok(nodes.into_iter().flatten().collect())
+}
+fn deserialize_regions<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<i64, Region>, D::Error> {
+    let regions: BTreeMap<i64, Option<Region>> = deserialize_or_default(d)?;
+    Ok(regions
+        .into_iter()
+        .filter_map(|(id, region)| Some((id, region?)))
+        .collect())
+}
 fn is_zero(v: &i64) -> bool {
     *v == 0
 }
@@ -168,6 +196,9 @@ pub struct ConnInfo {
         deserialize_with = "deserialize_psk"
     )]
     pub preshared_key: Option<[u8; 32]>,
+    /// Whether the server uses the hybrid post-quantum WireGuard handshake.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hybrid: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub region: Vec<Region>,
     #[serde(rename = "RegionID", skip_serializing_if = "is_zero")]
@@ -181,6 +212,7 @@ pub struct Region {
     pub region_id: i64,
     pub region_code: String,
     pub region_name: String,
+    #[serde(deserialize_with = "deserialize_nodes")]
     pub nodes: Vec<Node>,
 }
 
@@ -208,6 +240,7 @@ pub struct Node {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DerpMap {
+    #[serde(deserialize_with = "deserialize_regions")]
     pub regions: BTreeMap<i64, Region>,
 }
 
@@ -222,7 +255,6 @@ impl ConnInfo {
             ..Self::default()
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn expand(&mut self, url: Option<&str>, is_server: bool) -> Result<()> {
         expand(self, url, is_server).await
@@ -249,7 +281,11 @@ pub fn encode_addr(ci: &ConnInfo) -> Result<String> {
         fields.push(field("k", Value::Bytes(key.to_vec())));
     }
     if let Some(key) = ci.preshared_key.filter(|k| *k != [0; 32]) {
-        fields.push(field("q", Value::Bytes(key.to_vec())));
+        let len = if ci.hybrid { HYBRID_PSK_LEN } else { 32 };
+        fields.push(field("q", Value::Bytes(key[..len].to_vec())));
+    }
+    if ci.hybrid {
+        fields.push(field("y", Value::Bool(true)));
     }
     if !ci.region.is_empty() {
         let regions = ci
@@ -363,13 +399,38 @@ fn read_key(fields: &[(Value, Value)], name: &str) -> Result<Option<[u8; 32]>> {
     }
 }
 
+fn read_psk(fields: &[(Value, Value)]) -> Result<Option<&[u8]>> {
+    match lookup(fields, "q") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bytes(b)) => Ok(Some(b)),
+        _ => bail!("q must be a CBOR byte string"),
+    }
+}
+
 pub fn parse_addr(addr: &str) -> Result<ConnInfo> {
     let value = decode_addr(addr)?;
     let fields = as_map(&value)?;
+    let hybrid = read_bool(fields, "y")?;
+    let preshared_key = read_psk(fields)?
+        .map(|wire| {
+            let want = if hybrid { HYBRID_PSK_LEN } else { 32 };
+            if wire.len() != want {
+                bail!(
+                    "invalid tailcat address: WireGuard pre-shared key length {}, want {want}",
+                    wire.len()
+                );
+            }
+            let mut key = [0; 32];
+            key[..want].copy_from_slice(wire);
+            Ok(key)
+        })
+        .transpose()?
+        .filter(|k| *k != [0; 32]);
     let mut ci = ConnInfo {
         server_public: read_key(fields, "p")?.unwrap_or_default(),
         server_disco_public: read_key(fields, "k")?,
-        preshared_key: read_key(fields, "q")?.filter(|k| *k != [0; 32]),
+        preshared_key,
+        hybrid,
         region_id: read_int(fields, "i")?,
         region: Vec::new(),
     };
@@ -439,11 +500,14 @@ pub fn parse_addr_raw(addr: &str) -> Result<serde_json::Value> {
                 )
                 .into(),
             );
-            if let Some(k) = read_key(fields, "q")? {
+            if let Some(k) = read_psk(fields)? {
                 out.insert(
                     "PresharedKey".into(),
                     format!("psk:{}", hex::encode(k)).into(),
                 );
+            }
+            if read_bool(fields, "y")? {
+                out.insert("Hybrid".into(), true.into());
             }
             if let Some(k) = read_key(fields, "k")? {
                 out.insert(
@@ -525,10 +589,15 @@ pub fn unmap_nat64(addr: Ipv6Addr) -> IpAddr {
     }
 }
 
-pub fn encode_meow_ping(node: &[u8; 32], disco: &[u8; 32]) -> Vec<u8> {
+/// Identifies one client process. It changes when a client with the same key
+/// restarts, so that the server can drop the path state of the old process.
+pub type MeowInstance = [u8; 8];
+
+pub fn encode_meow_ping(node: &[u8; 32], disco: &[u8; 32], instance: &MeowInstance) -> Vec<u8> {
     let mut b = b"meow\x01".to_vec();
     b.extend_from_slice(node);
     b.extend_from_slice(disco);
+    b.extend_from_slice(instance);
     b
 }
 pub fn encode_meowed() -> Vec<u8> {
@@ -540,7 +609,9 @@ pub fn is_meow_packet(b: &[u8]) -> bool {
 pub fn is_meowed_packet(b: &[u8]) -> bool {
     b.starts_with(b"meow\x02")
 }
-pub fn parse_meow_ping(b: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+/// Returns the client's node key, disco key and instance. The instance is zero
+/// for clients that do not send one.
+pub fn parse_meow_ping(b: &[u8]) -> Option<([u8; 32], [u8; 32], MeowInstance)> {
     if b.len() < 69 || !b.starts_with(b"meow\x01") {
         return None;
     }
@@ -548,7 +619,11 @@ pub fn parse_meow_ping(b: &[u8]) -> Option<([u8; 32], [u8; 32])> {
     if disco == [0; 32] {
         return None;
     }
-    Some((b[5..37].try_into().ok()?, disco))
+    let instance = b
+        .get(69..77)
+        .map(|b| b.try_into().expect("slice length"))
+        .unwrap_or_default();
+    Some((b[5..37].try_into().ok()?, disco, instance))
 }
 
 /// NaCl's Curve25519/XSalsa20/Poly1305 box, including the 24-byte nonce.
@@ -952,6 +1027,7 @@ pub async fn resolve_addr(addr: &str, url: Option<&str>) -> Result<String> {
     }
     expand(&mut ci, url, false).await?;
     for region in &mut ci.region {
+        region.nodes.retain(|node| !node.stun_only);
         region.nodes.truncate(2);
     }
     ci.region_id = 0;
@@ -1156,16 +1232,22 @@ mod tests {
 
     #[test]
     fn meow_fixed_offsets_and_trailers() {
-        let ping = encode_meow_ping(&[1; 32], &[2; 32]);
-        assert_eq!(ping.len(), 69);
+        let ping = encode_meow_ping(&[1; 32], &[2; 32], &[3; 8]);
+        assert_eq!(ping.len(), 77);
         for n in 0..69 {
             assert!(parse_meow_ping(&ping[..n]).is_none());
         }
+        for n in 69..77 {
+            assert_eq!(
+                parse_meow_ping(&ping[..n]),
+                Some(([1; 32], [2; 32], [0; 8]))
+            );
+        }
         assert_eq!(
-            parse_meow_ping(&[ping, vec![3]].concat()),
-            Some(([1; 32], [2; 32]))
+            parse_meow_ping(&[ping, vec![4]].concat()),
+            Some(([1; 32], [2; 32], [3; 8]))
         );
-        assert!(parse_meow_ping(&encode_meow_ping(&[1; 32], &[0; 32])).is_none());
+        assert!(parse_meow_ping(&encode_meow_ping(&[1; 32], &[0; 32], &[3; 8])).is_none());
         assert!(is_meowed_packet(b"meow\x02extra"));
         assert!(!is_meow_packet(DISCO_MAGIC));
     }

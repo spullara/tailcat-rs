@@ -216,6 +216,44 @@ impl server::Handler for SshSession {
         Ok(())
     }
 
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _originator: &str,
+        _originator_port: u32,
+        reply: server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<()> {
+        // Shell users can already reach local services. File-only and
+        // forced-command sessions must not. Only address literals are allowed,
+        // so that forwarding never depends on DNS.
+        let target = host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .filter(|ip| ip.to_canonical().is_loopback())
+            .zip(u16::try_from(port).ok().filter(|port| *port != 0));
+        let Some(target) =
+            target.filter(|_| self.config.shell && self.config.forced_command.is_empty())
+        else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        tokio::spawn(async move {
+            let Ok(mut local) = tokio::net::TcpStream::connect(target).await else {
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                return;
+            };
+            reply.accept().await;
+            let mut remote = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut remote, &mut local).await;
+        });
+        Ok(())
+    }
+
     async fn channel_close(&mut self, id: ChannelId, _session: &mut Session) -> Result<()> {
         self.pending.remove(&id);
         Ok(())
@@ -338,7 +376,27 @@ async fn run_sftp<S: AsyncRead + AsyncWrite + Unpin>(
             }
             let mut data = vec![0; n as usize];
             stream.read_exact(&mut data).await?;
-            let packet = russh_sftp::protocol::Packet::try_from(&mut Bytes::from(data))?;
+            let request_id = match data[..] {
+                [3..=20 | 200, a, b, c, d, ..] => Some(u32::from_be_bytes([a, b, c, d])),
+                _ => None,
+            };
+            let packet = match russh_sftp::protocol::Packet::try_from(&mut Bytes::from(data)) {
+                Ok(packet) => packet,
+                Err(error) => {
+                    // One malformed request must not end the whole session.
+                    let id = request_id.ok_or(error)?;
+                    let status = russh_sftp::protocol::Status {
+                        id,
+                        status_code: russh_sftp::protocol::StatusCode::BadMessage,
+                        error_message: "bad message".into(),
+                        language_tag: "en-US".into(),
+                    };
+                    let reply = Bytes::try_from(russh_sftp::protocol::Packet::Status(status))?;
+                    stream.write_all(&reply).await?;
+                    stream.flush().await?;
+                    continue;
+                }
+            };
             // Disk operations can block (including on network-mounted shares).
             // Keep them off Tokio's workers while retaining ordered requests
             // and the session's capability/handle ownership.

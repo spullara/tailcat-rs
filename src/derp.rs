@@ -1,6 +1,9 @@
 //! Native DERP v2 client. A connection authenticates with the WireGuard node key.
 //! Datagram channels survive relay reconnections; delivery remains best effort.
-use crate::protocol::{Node, PrivateKey, Region, open_box, seal_box};
+use crate::{
+    protocol::{Node, PrivateKey, Region, open_box, seal_box},
+    proxy::{self, IoStream, ProxySettings},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use rand::{RngCore, rngs::OsRng};
 use rustls::{
@@ -24,10 +27,18 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{handshake::derive_accept_key, protocol::Role},
+};
+
+mod websocket;
+use websocket::WebSocketIo;
 
 pub type Packet = ([u8; 32], Vec<u8>);
 const MAX_PACKET: usize = 64 << 10;
 const MAX_FRAME: usize = (1 << 20) + 64;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DERP_MAGIC: &[u8] = b"DERP\xf0\x9f\x94\x91";
 
 pub struct DerpConnection {
@@ -51,9 +62,27 @@ impl Drop for DerpConnection {
     }
 }
 
-trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
 type RelayStream = BufReader<Box<dyn IoStream>>;
+
+/// How to reach the relays. `websocket` remembers whether the last connection
+/// needed a WebSocket, so that a reconnection tries that first.
+struct Dialer {
+    key: PrivateKey,
+    region: Region,
+    is_server: bool,
+    proxies: ProxySettings,
+    websocket: bool,
+}
+
+/// The relay was reached, but something on the way refused `Upgrade: DERP`.
+#[derive(Debug)]
+struct UpgradeError(anyhow::Error);
+impl std::fmt::Display for UpgradeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DERP HTTP upgrade failed: {:#}", self.0)
+    }
+}
+impl std::error::Error for UpgradeError {}
 
 /// Connect and authenticate before returning. Subsequent failures reconnect to
 /// any relay in the region without changing the channel handles.
@@ -62,18 +91,24 @@ pub async fn connect(
     region: &Region,
     is_server: bool,
 ) -> Result<DerpConnection> {
-    let stream = timeout(
-        Duration::from_secs(10),
-        open_region(private_key, region, is_server),
-    )
-    .await
-    .context("DERP connection timed out")??;
+    let dialer = Dialer {
+        key: private_key.clone(),
+        region: region.clone(),
+        is_server,
+        proxies: ProxySettings::from_env(),
+        websocket: false,
+    };
+    connect_with(dialer).await
+}
+
+async fn connect_with(mut dialer: Dialer) -> Result<DerpConnection> {
+    let stream = timeout(CONNECT_TIMEOUT, open_region(&mut dialer))
+        .await
+        .context("DERP connection timed out")??;
     let (outgoing, rx) = mpsc::channel(256);
     let (tx, incoming) = mpsc::channel(256);
-    let key = private_key.clone();
-    let region = region.clone();
     let task = tokio::spawn(async move {
-        relay_loop(stream, key, region, is_server, rx, tx).await;
+        relay_loop(stream, dialer, rx, tx).await;
     });
     Ok(DerpConnection {
         outgoing,
@@ -82,16 +117,45 @@ pub async fn connect(
     })
 }
 
-async fn open_region(key: &PrivateKey, region: &Region, is_server: bool) -> Result<RelayStream> {
-    let mut last_error = anyhow!("DERP region {} has no relay nodes", region.region_id);
-    for node in region.nodes.iter().filter(|n| !n.stun_only) {
-        match timeout(Duration::from_secs(5), open_node(key, node, is_server)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(error)) => last_error = error.context(format!("DERP node {}", node.host_name)),
-            Err(_) => last_error = anyhow!("DERP node {} timed out", node.host_name),
+async fn open_region(dialer: &mut Dialer) -> Result<RelayStream> {
+    let mut last_error = anyhow!("DERP region {} has no relay nodes", dialer.region.region_id);
+    for node in dialer.region.nodes.clone() {
+        if node.stun_only {
+            continue;
+        }
+        match open_node(dialer, &node).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error.context(format!("DERP node {}", node.host_name)),
         }
     }
     Err(last_error)
+}
+
+async fn open_node(dialer: &mut Dialer, node: &Node) -> Result<RelayStream> {
+    if dialer.websocket {
+        match attempt_node(dialer, node, true).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                tracing::debug!(%error, "DERP WebSocket failed; retrying without it");
+                dialer.websocket = false;
+            }
+        }
+    }
+    match attempt_node(dialer, node, false).await {
+        Err(error) if error.is::<UpgradeError>() => {
+            tracing::debug!(%error, "retrying DERP with a WebSocket");
+            let stream = attempt_node(dialer, node, true).await?;
+            dialer.websocket = true;
+            Ok(stream)
+        }
+        result => result,
+    }
+}
+
+async fn attempt_node(dialer: &Dialer, node: &Node, websocket: bool) -> Result<RelayStream> {
+    timeout(Duration::from_secs(5), dial_node(dialer, node, websocket))
+        .await
+        .context("timed out")?
 }
 
 fn port_of(node: &Node) -> Result<u16> {
@@ -102,8 +166,11 @@ fn port_of(node: &Node) -> Result<u16> {
     }
 }
 
-async fn tcp_connect(node: &Node) -> Result<TcpStream> {
+async fn tcp_connect(node: &Node, proxies: &ProxySettings) -> Result<Box<dyn IoStream>> {
     let port = port_of(node)?;
+    if let Some(proxy) = proxies.for_target(&node.host_name, port) {
+        return proxy::connect(proxy, &node.host_name, port).await;
+    }
     let mut targets = Vec::new();
     for s in [&node.ipv4, &node.ipv6] {
         if let Ok(ip) = s.parse::<IpAddr>() {
@@ -141,7 +208,7 @@ async fn tcp_connect(node: &Node) -> Result<TcpStream> {
         match result? {
             Ok(stream) => {
                 stream.set_nodelay(true)?;
-                return Ok(stream);
+                return Ok(Box::new(stream));
             }
             Err(e) => error = Some(e),
         }
@@ -209,7 +276,7 @@ impl ServerCertVerifier for NodeVerifier {
     }
 }
 
-fn verifier() -> Result<Arc<WebPkiServerVerifier>> {
+pub(crate) fn verifier() -> Result<Arc<WebPkiServerVerifier>> {
     static VERIFIER: OnceLock<Arc<WebPkiServerVerifier>> = OnceLock::new();
     if let Some(v) = VERIFIER.get() {
         return Ok(v.clone());
@@ -227,11 +294,11 @@ fn verifier() -> Result<Arc<WebPkiServerVerifier>> {
     Ok(v)
 }
 
-async fn open_node(key: &PrivateKey, node: &Node, is_server: bool) -> Result<RelayStream> {
-    if node.host_name.contains(['\r', '\n']) {
+async fn dial_node(dialer: &Dialer, node: &Node, websocket: bool) -> Result<RelayStream> {
+    if !proxy::valid_host(&node.host_name) {
         bail!("invalid DERP hostname");
     }
-    let tcp = tcp_connect(node).await?;
+    let tcp = tcp_connect(node, &dialer.proxies).await?;
     let mut expected_hash = None;
     let mut expected_name = None;
     if let Some(hash) = node.cert_name.strip_prefix("sha256-raw:") {
@@ -261,17 +328,24 @@ async fn open_node(key: &PrivateKey, node: &Node, is_server: bool) -> Result<Rel
         .connect(server_name, tcp)
         .await
         .context("DERP TLS handshake")?;
-    let mut stream = BufReader::new(Box::new(tls) as Box<dyn IoStream>);
-    let host = if node.host_name.contains(':') {
-        format!("[{}]", node.host_name)
+    let host = proxy::host_port(&node.host_name, port_of(node)?);
+    let host = host.strip_suffix(":443").unwrap_or(&host);
+    let mut stream = if websocket {
+        BufReader::new(Box::new(WebSocketIo::connect(tls, host).await?) as Box<dyn IoStream>)
     } else {
-        node.host_name.clone()
+        let mut stream = BufReader::new(Box::new(tls) as Box<dyn IoStream>);
+        timeout(Duration::from_secs(3), request_upgrade(&mut stream, host))
+            .await
+            .context("no response")
+            .and_then(|r| r)
+            .map_err(UpgradeError)?;
+        stream
     };
-    let host = if port_of(node)? != 443 {
-        format!("{host}:{}", port_of(node)?)
-    } else {
-        host
-    };
+    authenticate(&mut stream, &dialer.key, dialer.is_server).await?;
+    Ok(stream)
+}
+
+async fn request_upgrade(stream: &mut RelayStream, host: &str) -> Result<()> {
     stream
         .write_all(
             format!(
@@ -281,20 +355,11 @@ async fn open_node(key: &PrivateKey, node: &Node, is_server: bool) -> Result<Rel
         )
         .await?;
     stream.flush().await?;
-    read_http_upgrade(&mut stream).await?;
-    authenticate(&mut stream, key, is_server).await?;
-    Ok(stream)
+    read_http_upgrade(stream).await
 }
 
 async fn read_http_upgrade<R: AsyncRead + Unpin>(stream: &mut R) -> Result<()> {
-    let mut headers = Vec::new();
-    while !headers.ends_with(b"\r\n\r\n") {
-        if headers.len() >= 16384 {
-            bail!("DERP HTTP headers too large");
-        }
-        headers.push(stream.read_u8().await?);
-    }
-    let text = std::str::from_utf8(&headers).context("invalid DERP HTTP response")?;
+    let text = proxy::read_http_head(stream).await?;
     let status = text.lines().next().unwrap_or_default();
     if status.split_whitespace().nth(1) != Some("101") {
         bail!("DERP HTTP upgrade rejected: {status}");
@@ -438,9 +503,7 @@ async fn relay_session(
 
 async fn relay_loop(
     mut stream: RelayStream,
-    key: PrivateKey,
-    region: Region,
-    is_server: bool,
+    mut dialer: Dialer,
     mut outgoing: mpsc::Receiver<Packet>,
     incoming: mpsc::Sender<Packet>,
 ) {
@@ -457,12 +520,7 @@ async fn relay_loop(
             if outgoing.is_closed() {
                 return;
             }
-            match timeout(
-                Duration::from_secs(10),
-                open_region(&key, &region, is_server),
-            )
-            .await
-            {
+            match timeout(CONNECT_TIMEOUT, open_region(&mut dialer)).await {
                 Ok(Ok(connected)) => {
                     stream = connected;
                     break;
@@ -492,6 +550,10 @@ impl Drop for LocalRelayGuard {
 }
 
 pub async fn start_local_relay() -> Result<(Region, LocalRelayGuard)> {
+    start_relay(true).await
+}
+
+async fn start_relay(allow_derp_upgrade: bool) -> Result<(Region, LocalRelayGuard)> {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -535,10 +597,19 @@ pub async fn start_local_relay() -> Result<(Region, LocalRelayGuard)> {
                     connections.spawn(async move {
                         let result = async {
                             let mut tls = timeout(Duration::from_secs(5), acceptor.accept(socket)).await??;
-                            let mut headers = Vec::new();
-                            while !headers.ends_with(b"\r\n\r\n") {
-                                if headers.len() > 16384 { bail!("local DERP HTTP request too large"); }
-                                headers.push(timeout(Duration::from_secs(5), tls.read_u8()).await??);
+                            let head = timeout(Duration::from_secs(5), proxy::read_http_head(&mut tls)).await??;
+                            let websocket_key = head.lines().filter_map(|line| line.split_once(':'))
+                                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+                                .map(|(_, value)| value.trim());
+                            if let Some(websocket_key) = websocket_key {
+                                let accept = derive_accept_key(websocket_key.as_bytes());
+                                tls.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: derp\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await?;
+                                let socket = WebSocketStream::from_raw_socket(tls, Role::Server, Some(websocket::config())).await;
+                                return local_relay_client(WebSocketIo::new(socket), key, clients).await;
+                            }
+                            if !allow_derp_upgrade {
+                                tls.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                                bail!("DERP upgrade refused");
                             }
                             tls.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n").await?;
                             local_relay_client(tls, key, clients).await
@@ -705,5 +776,93 @@ mod tests {
                 .unwrap(),
             (b.public(), b"world".to_vec())
         );
+    }
+
+    async fn read_until(stream: &mut TcpStream, end: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        while !data.ends_with(end) {
+            data.push(stream.read_u8().await.unwrap());
+        }
+        data
+    }
+
+    /// A proxy that demands credentials and sends each connection to `relay`,
+    /// but only for the name `relay.example.com`.
+    async fn start_proxy(socks: bool, relay: u16) -> reqwest::Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if socks {
+                    let mut greeting = [0; 2];
+                    stream.read_exact(&mut greeting).await.unwrap();
+                    let mut methods = vec![0; greeting[1].into()];
+                    stream.read_exact(&mut methods).await.unwrap();
+                    assert!(methods.contains(&2));
+                    stream.write_all(&[5, 2]).await.unwrap();
+                    read_until(&mut stream, b"\x01\x04user\x06secret").await;
+                    stream.write_all(&[1, 0]).await.unwrap();
+                    let mut request = [0; 5 + 17 + 2];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request[..5], [5, 1, 0, 3, 17]);
+                    assert_eq!(&request[5..22], b"relay.example.com");
+                    stream
+                        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .unwrap();
+                } else {
+                    let head = read_until(&mut stream, b"\r\n\r\n").await;
+                    let head = String::from_utf8(head).unwrap();
+                    assert!(head.starts_with(&format!("CONNECT relay.example.com:{relay} ")));
+                    assert!(head.contains("Basic dXNlcjpzZWNyZXQ="));
+                    stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                }
+                tokio::spawn(async move {
+                    let mut relay = TcpStream::connect(("127.0.0.1", relay)).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut relay).await;
+                });
+            }
+        });
+        let scheme = if socks { "socks5" } else { "http" };
+        format!("{scheme}://user:secret@127.0.0.1:{port}")
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn relay_is_reached_through_proxies_and_without_the_derp_upgrade() {
+        for (socks, allow_upgrade) in [(false, true), (false, false), (true, false)] {
+            let (mut region, _guard) = start_relay(allow_upgrade).await.unwrap();
+            region.nodes[0].host_name = "relay.example.com".into();
+            let relay = region.nodes[0].derp_port as u16;
+            let direct = PrivateKey::new();
+            let proxied = PrivateKey::new();
+            let mut receiver = connect(&direct, &region, true).await.unwrap();
+            // A relay without an address is reachable through the proxy only.
+            region.nodes[0].ipv4 = "none".into();
+            let sender = connect_with(Dialer {
+                key: proxied.clone(),
+                region,
+                is_server: false,
+                proxies: ProxySettings {
+                    https: Some(start_proxy(socks, relay).await),
+                    ..Default::default()
+                },
+                websocket: false,
+            })
+            .await
+            .unwrap();
+            let packet = vec![7; MAX_PACKET];
+            sender
+                .outgoing
+                .send((direct.public(), packet.clone()))
+                .await
+                .unwrap();
+            let received = timeout(Duration::from_secs(5), receiver.incoming.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received, (proxied.public(), packet));
+        }
     }
 }

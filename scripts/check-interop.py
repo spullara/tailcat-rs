@@ -22,7 +22,7 @@ import tempfile
 
 
 REFERENCE_URL = "https://github.com/tailscale/tailcat.git"
-REFERENCE_COMMIT = "83921d7141b80db20fd733ee195c805d2721e489"
+REFERENCE_COMMIT = "99a157626aa205966c71d416d581069b551a178e"
 
 
 def stop_process_tree(process):
@@ -192,14 +192,18 @@ def main():
         native.append("./cmd/tailcat")
         # The subprocess budget also covers downloading Go's pinned toolchain
         # and compiling dependencies, which go test's -timeout does not cover.
-        run_tests(native, required_tests=["TestRustInterop", "TestRustInteropBinaries", "TestRustInteropPerf"], cwd=reference, env=env, timeout=1800)
+        run_tests(native, required_tests=[
+            "TestRustInterop", "TestRustInteropPerf",
+            "TestRustInteropBinaries/RustClientGoServer/HybridPipe",
+            "TestRustInteropBinaries/GoClientRustServer/HybridPipe",
+        ], cwd=reference, env=env, timeout=1800)
         if args.web_dist is not None:
             run_tests(
                 [
                     "go", "test", "-json", "-count=1", "-timeout=180s", "-v", "-run",
                     "^TestBrowser", "./web", "-run-headless-browser-tests",
                 ],
-                required_tests=["TestBrowserReceives", "TestBrowserSends", "TestBrowserSendsTextUI", "TestBrowserReceivesTextUI", "TestBrowserClosedConnectionIsolation"],
+                required_tests=["TestBrowserReceives", "TestBrowserSends", "TestBrowserSendsTextUI", "TestBrowserReceivesTextUI", "TestBrowserSaveFileCancelAndFallback", "TestBrowserClosedConnectionIsolation"],
                 cwd=reference,
                 env=env,
                 timeout=1200,

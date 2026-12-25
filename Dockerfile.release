@@ -5,5 +5,5 @@ LABEL org.opencontainers.image.source="https://github.com/spullara/tailcat-rs"
 ARG TARGETPLATFORM
 COPY $TARGETPLATFORM/tailcat /usr/local/bin/tailcat
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/tailcat/
-COPY third_party/boringtun/LICENSE /usr/share/doc/tailcat/boringtun/LICENSE
+COPY src/wireguard/LICENSE /usr/share/doc/tailcat/boringtun/LICENSE
 ENTRYPOINT ["/usr/local/bin/tailcat"]

@@ -10,7 +10,7 @@ use russh_sftp::{
 use std::fs;
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 fn fixture() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -622,4 +622,74 @@ async fn ssh_public_key_authentication_rejects_strangers() {
             .unwrap()
             .success()
     );
+}
+
+async fn sftp_reply(client: &mut DuplexStream, request: &[u8]) -> Vec<u8> {
+    client.write_u32(request.len() as u32).await.unwrap();
+    client.write_all(request).await.unwrap();
+    let mut reply = vec![0; client.read_u32().await.unwrap() as usize];
+    client.read_exact(&mut reply).await.unwrap();
+    reply
+}
+
+#[tokio::test]
+async fn malformed_sftp_request_does_not_end_the_session() {
+    let dir = fixture();
+    let share = FileShare::new(dir.path(), FileMode::ReadOnly).unwrap();
+    let files = files::Files::new(Some(&share));
+    let (mut client, server) = tokio::io::duplex(4096);
+    tokio::spawn(async move { run_sftp(server, files).await.0 });
+    assert_eq!(sftp_reply(&mut client, &[1, 0, 0, 0, 3]).await[0], 2);
+    // STAT with a path that is longer than the packet.
+    let status = sftp_reply(&mut client, &[17, 0, 0, 0, 7, 0, 0, 1, 0, b'x']).await;
+    assert_eq!(status[..9], [101, 0, 0, 0, 7, 0, 0, 0, 5]);
+    // REALPATH "." still works.
+    let name = sftp_reply(&mut client, &[16, 0, 0, 0, 8, 0, 0, 0, 1, b'.']).await;
+    assert_eq!(name[..5], [104, 0, 0, 0, 8]);
+}
+
+#[tokio::test]
+async fn ssh_forwards_to_loopback_for_shell_users_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = u32::from(listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (mut reader, mut writer) = stream.split();
+            tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+        }
+    });
+    let shell = ssh_client(config(dir.path(), true, None)).await;
+    let channel = shell
+        .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
+        .await
+        .unwrap();
+    let mut stream = channel.into_stream();
+    stream.write_all(b"forwarded").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    stream.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"forwarded");
+    for host in ["localhost", "192.0.2.1"] {
+        assert!(
+            shell
+                .channel_open_direct_tcpip(host, port, "127.0.0.1", 1)
+                .await
+                .is_err()
+        );
+    }
+
+    let share = FileShare::new(dir.path(), FileMode::ReadOnly).unwrap();
+    let files_only = ssh_client(config(dir.path(), false, Some(share))).await;
+    let mut forced = SshConfig::with_key_path(true, None, &dir.path().join("ssh/key")).unwrap();
+    forced.forced_command = vec!["true".into()];
+    let forced = ssh_client(Arc::new(forced)).await;
+    for client in [files_only, forced] {
+        assert!(
+            client
+                .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
+                .await
+                .is_err()
+        );
+    }
 }

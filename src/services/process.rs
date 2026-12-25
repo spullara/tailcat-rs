@@ -81,12 +81,24 @@ pub fn exec_handler(args: Vec<String>) -> TcpHandler {
                     drop(stdin);
                     Ok::<_, std::io::Error>(())
                 };
+                // The command may stop reading before the client stops sending,
+                // so a failed or unfinished input does not end the session.
+                let input = async {
+                    let _ = input.await;
+                    std::future::pending::<()>().await
+                };
                 let output = async {
                     tokio::io::copy(&mut stdout, &mut write).await?;
                     write.shutdown().await
                 };
-                tokio::try_join!(input, output)?;
-                child.wait().await?;
+                let finish = async {
+                    output.await?;
+                    child.wait().await
+                };
+                tokio::select! {
+                    status = finish => { status?; }
+                    () = input => {}
+                }
                 Ok(())
             }
             .await;

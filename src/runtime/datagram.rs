@@ -61,13 +61,17 @@ pub enum AcceptedConnection {
 /// A runtime port claim. Dropping it releases the claim; existing flows stay open.
 pub struct Listener {
     pub(super) port: u16,
-    pub(super) incoming: mpsc::Receiver<AcceptedConnection>,
+    pub(super) incoming: mpsc::Receiver<(AcceptedConnection, ConnectionInfo)>,
 }
 impl Listener {
     pub fn port(&self) -> u16 {
         self.port
     }
     pub async fn accept(&mut self) -> Result<AcceptedConnection> {
+        Ok(self.accept_with_info().await?.0)
+    }
+    /// Accept a connection and learn which client opened it.
+    pub async fn accept_with_info(&mut self) -> Result<(AcceptedConnection, ConnectionInfo)> {
         self.incoming
             .recv()
             .await
@@ -162,11 +166,12 @@ impl Actor {
             if listener.is_none() && handler.is_none() {
                 return;
             }
+            let info = self.connection_info(flow.0, flow.1);
             let stream = self.new_udp_flow(flow);
             if let Some(tx) = listener {
-                let _ = tx.try_send(AcceptedConnection::Udp(stream));
+                let _ = tx.try_send((AcceptedConnection::Udp(stream), info));
             } else if let Some(handler) = handler {
-                tokio::spawn(handler(stream));
+                spawn_handler(info, move || handler(stream));
             }
         }
         if let Some(state) = self.udp_flows.get_mut(&flow) {

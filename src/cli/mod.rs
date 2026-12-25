@@ -2,7 +2,9 @@
 
 mod args;
 mod clients;
+mod connlog;
 mod keys;
+mod qr;
 mod serving;
 mod util;
 
@@ -110,7 +112,7 @@ pub async fn main() -> i32 {
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         tracing_subscriber::EnvFilter::new(if args.verbose {
-            "tailcat=debug,boringtun=info"
+            "tailcat=debug,tailcat::wireguard=info"
         } else {
             "off"
         })

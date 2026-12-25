@@ -2,17 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::errors::WireGuardError;
-use crate::noise::{Tunn, TunnResult};
+use super::{Tunn, TunnResult};
 use std::mem;
 use std::ops::{Index, IndexMut};
 
 use std::time::Duration;
 
-#[cfg(feature = "mock-instant")]
-use mock_instant::Instant;
-
-#[cfg(not(feature = "mock-instant"))]
-use crate::sleepyinstant::Instant;
+use super::clock::Instant;
 
 // Some constants, represent time in seconds
 // https://www.wireguard.com/papers/wireguard.pdf#page=14
@@ -112,6 +108,7 @@ impl Tunn {
     pub(super) fn timer_tick(&mut self, timer_name: TimerName) {
         match timer_name {
             TimeLastPacketReceived => {
+                self.authenticated += 1;
                 self.timers.want_keepalive = true;
                 self.timers.want_handshake = false;
             }
@@ -132,8 +129,7 @@ impl Tunn {
         session_idx: usize,
     ) {
         self.timer_tick(TimeSessionEstablished);
-        self.timers.session_timers[session_idx % crate::noise::N_SESSIONS] =
-            self.timers[TimeCurrent];
+        self.timers.session_timers[session_idx % super::N_SESSIONS] = self.timers[TimeCurrent];
         self.timers.is_initiator = is_initiator;
     }
 

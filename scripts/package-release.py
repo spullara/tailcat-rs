@@ -45,7 +45,7 @@ def main():
         parser.error(f"missing native binary: {binary}; build with --target {args.target}")
     args.output.mkdir(parents=True, exist_ok=True)
     files = [(binary, binary_name)]
-    for path in ["LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "third_party/boringtun/LICENSE"]:
+    for path in ["LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "src/wireguard/LICENSE"]:
         source = Path(path)
         if not source.is_file():
             parser.error(f"missing required release notice: {source}")

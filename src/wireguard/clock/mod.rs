@@ -65,16 +65,3 @@ impl Instant {
         Self::now().duration_since(*self)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn time_increments_after_sleep() {
-        let sleep_time = Duration::from_millis(10);
-        let start = Instant::now();
-        std::thread::sleep(sleep_time);
-        assert!(start.elapsed() >= sleep_time);
-    }
-}

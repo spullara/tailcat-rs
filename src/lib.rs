@@ -4,12 +4,15 @@ pub mod cli;
 pub mod derp;
 pub mod perf;
 pub mod protocol;
+mod proxy;
 pub mod runtime;
 pub mod services;
 pub mod webdemo;
+#[allow(clippy::all, dead_code, deprecated, mismatched_lifetime_syntaxes)]
+mod wireguard;
 
 pub use protocol::{ConnInfo, PrivateKey, Region, parse_addr};
 pub use runtime::{
-    AcceptedConnection, Client, DatagramStream, Listener, PeerStatus, PingResult, RuntimeStatus,
-    Server, ServerConfig, TcpHandler, UdpHandler,
+    AcceptedConnection, AllowClient, Client, ConnectionInfo, DatagramStream, KeySet, Listener,
+    PeerStatus, PingResult, RuntimeStatus, Server, ServerConfig, TcpHandler, UdpHandler,
 };

@@ -182,6 +182,7 @@ pub async fn genkey(args: &Args) -> Result<()> {
         } else {
             None
         },
+        hybrid: false,
         server_public: private.public(),
         server_disco_public: Some(private.disco_public()),
         region: vec![],
