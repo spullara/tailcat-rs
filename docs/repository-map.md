@@ -10,7 +10,7 @@ The protocol and application behavior originate in
 was extracted from the independent Rust port in
 [spullara/tailcat at `689b74e2405c18fbdf4b21a0610d8c1abae8f334`](https://github.com/spullara/tailcat/tree/689b74e2405c18fbdf4b21a0610d8c1abae8f334).
 The compatibility baseline is now original upstream commit
-[`83921d7`](https://github.com/tailscale/tailcat/tree/83921d7141b80db20fd733ee195c805d2721e489).
+[`99a1576`](https://github.com/tailscale/tailcat/tree/99a157626aa205966c71d416d581069b551a178e).
 A test-only patch preserves the fork's Rust test hooks and adds mixed performance
 tests. Go runs only in temporary test checkouts; it is not part of the application.
 
@@ -20,28 +20,31 @@ tests. Go runs only in temporary test checkouts; it is not part of the applicati
 |---|---|
 | [src/lib.rs](../src/lib.rs) | Public modules and client/server type exports |
 | [src/runtime.rs](../src/runtime.rs) | Native actor, lifecycle, bounded streams, WireGuard, smoltcp, STUN/disco, direct paths, status snapshots |
+| [src/runtime/clients.rs](../src/runtime/clients.rs) | Client admission, `KeySet` allowlists, restarts, disconnection, idle clients set aside |
 | [src/runtime/datagram.rs](../src/runtime/datagram.rs) | Bounded UDP flows, idle expiry, and runtime listener claims |
 | [src/perf.rs](../src/perf.rs) | Compatible performance control/data protocol, pacing and measurements |
 | [src/services/authorized_keys.rs](../src/services/authorized_keys.rs), [src/services/process.rs](../src/services/process.rs) | SSH key sources and per-connection programs |
 | [src/protocol.rs](../src/protocol.rs) | Key derivation, address serialization, DERP metadata, region selection, persistent map cache, NAT64 addressing |
 | [src/derp.rs](../src/derp.rs) | TLS/HTTP upgrade, DERP authentication and frames, reconnecting relay transport, local test relay |
+| [src/derp/websocket.rs](../src/derp/websocket.rs) | DERP over WebSocket, used when a proxy blocks the DERP upgrade |
+| [src/proxy.rs](../src/proxy.rs) | Relay connections through HTTP CONNECT and SOCKS5 proxies from the environment |
+| [src/wireguard](../src/wireguard/) | WireGuard engine derived from BoringTun, with the optional ML-KEM-768 handshake; shared with the browser |
 | [src/bin/tailcat.rs](../src/bin/tailcat.rs), [src/cli/mod.rs](../src/cli/mod.rs) | Executable entry and command dispatch |
 | [src/cli/args.rs](../src/cli/args.rs), [src/cli/util.rs](../src/cli/util.rs) | Flag parsing, help, validation, address classification, subprocess quoting |
 | [src/cli/keys.rs](../src/cli/keys.rs) | Saved identities, generation, permissions, default key selection |
 | [src/cli/clients.rs](../src/cli/clients.rs) | Pipe, ping, SOCKS, forwarding, SSH/scp, native SFTP listing |
 | [src/cli/serving.rs](../src/cli/serving.rs) | Service selection, port handlers, receiver, client allowlists |
+| [src/cli/connlog.rs](../src/cli/connlog.rs), [src/cli/qr.rs](../src/cli/qr.rs) | `--log` access log and `--qr` terminal codes |
 | [src/services/mod.rs](../src/services/mod.rs) | SSH session channels, host identity, SFTP dispatch, listing client |
 | [src/services/shell.rs](../src/services/shell.rs) | Unix/Windows shell processes, PTY, resize, signals, output and exit handling |
 | [src/services/files.rs](../src/services/files.rs) | Rooted capability filesystem and SFTP access policies |
 | [wasm/src/lib.rs](../wasm/src/lib.rs) | Browser networking API, WebSocket DERP, WireGuard/TCP lifecycle and JS bindings |
 | [web/app.js](../web/app.js), [web/index.html](../web/index.html) | Browser DOM, file selection, transfer streams, UI; intentional JavaScript/HTML source |
 | [src/webdemo.rs](../src/webdemo.rs), [src/bin/tailcat-webdist.rs](../src/bin/tailcat-webdist.rs), [src/bin/tailcat-web.rs](../src/bin/tailcat-web.rs) | Rust/WASM distribution build, compression and local HTTP serving |
-| [third_party/boringtun](../third_party/boringtun/) | Browser-compatible BoringTun with documented clock/entropy adaptation |
 | [examples](../examples/) | Compilable library server/client examples |
 | [Makefile](../Makefile), [.github/workflows](../.github/workflows/), [scripts](../scripts/) | Rust checks, packaging, optional external interoperability and releases |
 
-Native builds use upstream BoringTun from crates.io. Browser builds use the
-vendored adaptation. The browser page directly initializes the generated
+Native and browser builds compile the same WireGuard engine. The browser page directly initializes the generated
 wasm-bindgen module; there is no Go runtime or Go-to-JavaScript bootstrap.
 The web builder copies the JavaScript and HTML source and emits Rust bindings
 and compressed WASM assets.
@@ -52,8 +55,7 @@ The default Cargo feature set provides the native `tailcat` CLI and library.
 `web-tools` enables the two web distribution and HTTP-serving binaries.
 Development builds and CI use `--all-features` to check both paths;
 plain `cargo install tailcat` selects only the CLI once the crate is published.
-The registry package excludes browser assets, the nested WASM crate, and the
-vendored browser dependency source. An installed web builder needs a full
+The registry package excludes browser assets and the nested WASM crate. An installed web builder needs a full
 checkout supplied through `--web-dir`; it resolves the WASM manifest from that
 source directory instead of the build-time Cargo path.
 
@@ -73,7 +75,7 @@ not test the OIDC exchange. See
 flowchart TD
     CLI[CLI or library caller] --> Pipe[Bounded asynchronous stream]
     Pipe --> TCP[smoltcp userspace TCP / IPv6]
-    TCP --> WG[BoringTun WireGuard peer]
+    TCP --> WG[WireGuard peer]
     WG --> Path{Authenticated direct path available?}
     Path -->|yes| UDP[UDP socket]
     Path -->|no| DERP[DERP frames over TLS]
@@ -109,14 +111,17 @@ than blocking the packet-processing actor indefinitely.
    `github.com/tailscale/tailcat disco key v1`, then clamped. Exposing a disco
    public key must not expose the node public key that grants access.
 2. An address is `tc` followed by unpadded URL-safe base64 of CBOR. Top-level
-   keys are `p` (node key), `k` (disco key), `q` (WireGuard PSK), `r` (embedded regions), and `i`
+   keys are `p` (node key), `k` (disco key), `q` (WireGuard PSK), `y` (hybrid handshake), `r` (embedded regions), and `i`
    (region ID). All keys are CBOR byte strings, not strings or integer arrays.
    Encoding omits redundant region IDs/names; parsing reconstructs them.
    The address vocabulary is deliberately independent of upstream DERP structs.
 3. A DERP frame is one type byte plus a big-endian 32-bit payload length. The
    TLS HTTP upgrade is followed by the DERP v2 NaCl-box authentication exchange.
    Peer keys supplied by DERP identify the packet's authenticated sender.
-4. A meow ping is `meow`, type `1`, 32-byte node key, 32-byte disco key. The
+   If the upgrade fails, the client uses the same frames in a WebSocket.
+4. A meow ping is `meow`, type `1`, 32-byte node key, 32-byte disco key, and an
+   optional 8-byte random client instance. A new instance for a known key means
+   that the client restarted, so the server drops its old direct path. The
    server checks the DERP sender against the claimed node key and its allowlist
    before adding a WireGuard peer. Its acknowledgement is `meow`, type `2`.
    Zero discovery keys and malformed input are rejected. Meow messages retry
@@ -155,7 +160,8 @@ names are rejected before DNS queries.
 by default; exit-node destinations are explicit IP addresses or locally resolved
 hostnames, while `server.tailcat` selects the server itself.
 
-The built-in SSH server accepts session channels, runs as the current OS user,
+The built-in SSH server accepts session channels, and, for shell users, TCP
+forwarding to loopback addresses. It runs as the current OS user,
 and supports either authentication-free access or an explicit SSH key allowlist.
 Shell access and file access are
 independent capabilities. Only TERM, LANG, and LC_* environment variables are
@@ -201,9 +207,10 @@ surviving a completed close handshake. Binaries and examples are also compiled.
 ### Optional external interoperability
 
 [scripts/check-interop.py](../scripts/check-interop.py) fetches the pinned
-[upstream snapshot](https://github.com/tailscale/tailcat/tree/83921d7141b80db20fd733ee195c805d2721e489)
+[upstream snapshot](https://github.com/tailscale/tailcat/tree/99a157626aa205966c71d416d581069b551a178e)
 into a temporary directory and applies `scripts/interop-harness.patch`.
-The patch changes test hooks only, adds mixed Go/Rust performance tests, and
+The patch changes test hooks only, adds mixed Go/Rust performance and hybrid
+handshake tests, and
 waits for browser test state to exist before polling it. The runner requires
 each selected test group to pass; an empty or skipped selection is an error.
 It requires Python 3, Git, Go 1.27, and network access to fetch the reference
@@ -214,6 +221,9 @@ make interop       # Focused wire tests, including both CLI pairings
 make interop-full  # Reference CLI behavior suite against the Rust executable
 make interop-web   # Build Rust browser assets and run external browser tests
 ```
+
+Set `TS_DEBUG_ALWAYS_USE_DERP=1`, as with the Go version, to test without direct
+UDP paths.
 
 Or select a binary and browser distribution directly:
 

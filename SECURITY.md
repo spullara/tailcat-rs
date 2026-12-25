@@ -27,13 +27,18 @@ across restarts, so previously shared addresses remain relevant.
 access. It has no separate SSH user authentication. `ssh` can require an explicit SSH public-key allowlist; `exec` and forced SSH
 commands grant access to the selected program. New server addresses include a
 WireGuard PSK; old or explicitly PSK-free identities have no such extra key.
+`serve --hybrid` adds an experimental ML-KEM-768 exchange to the handshake; it
+has had no independent review. SSH clients with shell access can also forward
+connections to loopback addresses of the server; file-only and forced-command
+sessions cannot. A `serve` mapping to a Unix socket gives clients the access
+that the current OS user has to that socket.
 An exit node grants TCP and UDP
 access through the server's network. Writable shares grant the specified file
 operations. Limit these capabilities to intended clients; use `--allow` with
 client identity keys or forward to an existing authenticated service where
 appropriate.
 
-The native implementation uses BoringTun, smoltcp, a Rust DERP/discovery
+The native implementation uses a WireGuard engine derived from BoringTun, smoltcp, a Rust DERP/discovery
 runtime, russh/russh-sftp, and capability-relative filesystem access. WireGuard
 encrypts traffic end to end, including when DERP relays carry it. Relays still
 observe connection and traffic metadata. Discovery uses a separate key so

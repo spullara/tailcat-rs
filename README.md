@@ -19,7 +19,7 @@ This is an independent port, not a Tailscale-maintained release. It was extracte
 from the Rust port in
 [spullara/tailcat at `689b74e`](https://github.com/spullara/tailcat/tree/689b74e2405c18fbdf4b21a0610d8c1abae8f334),
 which used the original Go implementation as a compatibility reference.
-The current compatibility baseline is [tailscale/tailcat at `83921d7`](https://github.com/tailscale/tailcat/tree/83921d7141b80db20fd733ee195c805d2721e489). The interoperability runner applies a test-only adapter patch to that pinned upstream checkout. This checkout includes no compiled Go code or Go repository history. See the
+The current compatibility baseline is [tailscale/tailcat at `99a1576`](https://github.com/tailscale/tailcat/tree/99a157626aa205966c71d416d581069b551a178e). The interoperability runner applies a test-only adapter patch to that pinned upstream checkout. This checkout includes no compiled Go code or Go repository history. See the
 [repository map](docs/repository-map.md) for architecture, protocol details,
 and validation provenance.
 
@@ -119,6 +119,18 @@ tailcat serve 80:8080 443:192.168.1.10:8443
 tailcat serve all
 ```
 
+A target can also be a Unix socket. A socket path without a port receives the
+connections to all ports that nothing else serves:
+
+```sh
+tailcat serve 80:/run/app.sock
+tailcat serve 22 unix:app.sock
+```
+
+Add `--qr` to `serve` or `recv` to print the address as a QR code too. Add
+`--log` to write one line to stderr for each client admitted or refused and for
+each connection opened, closed, or refused.
+
 Connect a client stream to one served port:
 
 ```sh
@@ -194,6 +206,10 @@ Connect interactively or run a command:
 tailcat ssh tcADDRESS
 tailcat ssh tcADDRESS ls -la
 ```
+
+`tailcat ssh` and `tailcat cp` take `-i <identity-file>` to use one SSH key.
+OpenSSH forwarding (`ssh -L`, `ssh -D`) through a shell server can reach loopback
+addresses of the server, given as IP addresses such as `127.0.0.1`.
 
 Use `serve --allow=... no-auth-ssh` to restrict access to client identities.
 A shell server also provides SFTP with the current user's filesystem access
@@ -275,6 +291,10 @@ New server addresses include a WireGuard pre-shared key (PSK).
 their PSK choice; older saved keys remain usable without a PSK. An explicit
 `serve --psk=true` requires a PSK in the saved key.
 
+`serve --hybrid` adds a post-quantum ML-KEM-768 exchange to the WireGuard
+handshake. It is experimental, and clients older than this feature reject the
+address.
+
 A server normally creates an ephemeral key. `genkey` saves an identity so the
 server address can remain stable across restarts:
 
@@ -344,6 +364,10 @@ tailcat serve 22
 A custom DERP server needs a hostname and valid TLS certificate. For a relay
 fleet, point both peers at your own map with `--derpmap-url`.
 
+Relay connections obey `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. Proxies can be
+`http://`, `https://`, or `socks5://` URLs. If a proxy blocks the DERP
+protocol upgrade, tailcat uses a WebSocket instead.
+
 Inspect an address without connecting, or expand a region ID into embedded
 relay metadata:
 
@@ -373,6 +397,12 @@ are complete, compilable examples. After sending a request, call `shutdown()`
 on the stream's write side, continue reading the response, and call
 `drain_tcp()` before closing the client. This lets the userspace TCP stack
 finish FIN/ACK delivery.
+
+`ServerConfig::allow_client` decides, with an async callback, whether to admit a
+client key. `KeySet` is a ready-made allowlist that can change while the server
+runs. `Server::disconnect_client` ends all connections of one client; remove its
+key from the allowlist first, or it can connect again. Set `hybrid` for the
+post-quantum handshake; `Server::tailcat_addr` then carries it.
 
 `Client::dial_udp_port` and `dial_udp` return bounded datagram flows. Each
 `recv()` returns one packet; `send()` sends one packet, including empty packets.
@@ -411,8 +441,7 @@ cargo install --path . --locked --features web-tools \
   --bin tailcat-web --bin tailcat-webdist
 ```
 
-The published Cargo package contains the native code, not the browser source
-and vendored WASM dependency tree. Building a browser distribution therefore
+The published Cargo package contains the native code, not the browser source. Building a browser distribution therefore
 requires a full repository checkout even when the web tools are installed.
 From another working directory, pass its `web/` path explicitly:
 
@@ -432,7 +461,7 @@ is a separate deployment and does not identify the version of this Rust port.
 
 ## Architecture and releases
 
-The native runtime combines BoringTun for WireGuard, smoltcp for TCP,
+The native runtime combines a BoringTun-derived WireGuard engine, smoltcp for TCP,
 Tokio for I/O, and a Rust DERP/discovery implementation. SSH/SFTP use
 russh and russh-sftp; rooted shares use cap-std and terminals use portable-pty.
 See [docs/repository-map.md](docs/repository-map.md) for module boundaries,
