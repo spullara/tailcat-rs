@@ -43,6 +43,15 @@ impl Segment {
     fn len(&self) -> usize {
         self.end - self.start
     }
+    /// Remove the bytes before `start`. smoltcp ignores the FIN of a segment
+    /// whose data it already has.
+    fn trim(&mut self, start: TcpSeqNumber) {
+        let Some(tcp) = tcp(&self.packet) else { return };
+        let payload = IPV6_HEADER + tcp.header_len() as usize;
+        self.packet.drain(payload..payload + (start - self.start));
+        self.start = start;
+        edit(&mut self.packet, |tcp| tcp.set_seq_number(start));
+    }
 }
 
 /// The sending half of one TCP connection. Times are relative to any fixed point.
@@ -237,6 +246,11 @@ impl Sender {
         {
             receive(segment);
             self.segments.pop_front();
+        }
+        if let Some(segment) = self.segments.front_mut()
+            && segment.start < ack
+        {
+            segment.trim(ack);
         }
         for (left, right) in selected.into_iter().flatten() {
             let (left, right) = (TcpSeqNumber(left as i32), TcpSeqNumber(right as i32));
