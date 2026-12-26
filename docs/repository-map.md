@@ -22,7 +22,7 @@ tests. Go runs only in temporary test checkouts; it is not part of the applicati
 | [src/runtime.rs](../src/runtime.rs) | Native actor, lifecycle, bounded streams, WireGuard, smoltcp, STUN/disco, direct paths, status snapshots |
 | [src/runtime/clients.rs](../src/runtime/clients.rs) | Client admission, `KeySet` allowlists, restarts, disconnection, idle clients set aside |
 | [src/runtime/datagram.rs](../src/runtime/datagram.rs) | Bounded UDP flows, idle expiry, and runtime listener claims |
-| [src/tcp_recovery.rs](../src/tcp_recovery.rs) | Workaround for a smoltcp 0.14 stall after a closed TCP window opens; shared with the browser |
+| [src/tcp_recovery.rs](../src/tcp_recovery.rs) | TCP loss recovery and congestion control between smoltcp and the tunnel; shared with the browser |
 | [src/perf.rs](../src/perf.rs) | Compatible performance control/data protocol, pacing and measurements |
 | [src/services/authorized_keys.rs](../src/services/authorized_keys.rs), [src/services/process.rs](../src/services/process.rs) | SSH key sources and per-connection programs |
 | [src/protocol.rs](../src/protocol.rs) | Key derivation, address serialization, DERP metadata, region selection, persistent map cache, NAT64 addressing |

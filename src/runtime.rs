@@ -4,7 +4,7 @@
 use crate::{
     derp,
     protocol::{self, ConnInfo, MeowInstance, PrivateKey, Region},
-    tcp_recovery::{self, WindowWatch},
+    tcp_recovery,
     wireguard::{Tunn, TunnResult},
 };
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -470,7 +470,7 @@ struct Link {
     read_closed: bool,
     started: Instant,
     time_wait: Option<Instant>,
-    window: WindowWatch,
+    sender: tcp_recovery::Sender,
 }
 struct Peer {
     key: [u8; 32],
@@ -823,7 +823,7 @@ impl Actor {
                     read_closed: false,
                     started: Instant::now(),
                     time_wait: None,
-                    window: WindowWatch::default(),
+                    sender: tcp_recovery::Sender::default(),
                 });
                 self.advertise().await;
             }
@@ -1084,7 +1084,7 @@ impl Actor {
                                     read_closed: false,
                                     started: Instant::now(),
                                     time_wait: None,
-                                    window: WindowWatch::default(),
+                                    sender: tcp_recovery::Sender::default(),
                                 });
                             }
                         }
@@ -1094,17 +1094,11 @@ impl Actor {
                 return;
             }
         }
-        let retransmit = if ip.next_header() == IpProtocol::Tcp {
-            self.watch_window(&ip, &packet)
-        } else {
-            None
-        };
-        self.device.incoming.push_back(packet);
-        if let Some(ack) = retransmit {
-            self.device
-                .incoming
-                .extend(std::iter::repeat_n(ack, tcp_recovery::DUPLICATE_ACKS));
+        let now = self.start.elapsed();
+        if let Some(link) = self.link(&packet, true) {
+            link.sender.incoming(now, &packet);
         }
+        self.device.incoming.push_back(packet);
     }
     async fn send_packet(&self, key: [u8; 32], packet: Vec<u8>) {
         if let Some(endpoint) = self.peers.get(&key).and_then(Peer::direct_endpoint)
@@ -1135,8 +1129,19 @@ impl Actor {
             self.wakeup.0.notify_one();
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
-        let mut buf = std::mem::take(&mut self.packet_buffer);
+        let now = self.start.elapsed();
+        let mut ready = Vec::new();
         while let Some(packet) = self.device.outgoing.pop_front() {
+            match self.link(&packet, false) {
+                Some(link) => link.sender.outgoing(now, packet, &mut ready),
+                None => ready.push(packet),
+            }
+        }
+        for link in &mut self.links {
+            link.sender.poll(now, &mut ready);
+        }
+        let mut buf = std::mem::take(&mut self.packet_buffer);
+        for packet in ready {
             if packet.len() < 40 {
                 continue;
             }
@@ -1486,17 +1491,21 @@ impl Actor {
         }
     }
 
-    fn watch_window(&mut self, ip: &Ipv6Packet<&[u8]>, packet: &[u8]) -> Option<Vec<u8>> {
+    /// Find the connection of a TCP packet.
+    fn link(&mut self, packet: &[u8], incoming: bool) -> Option<&mut Link> {
+        let ip = Ipv6Packet::new_checked(packet).ok()?;
+        if ip.next_header() != IpProtocol::Tcp {
+            return None;
+        }
         let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-        let flow = (
-            IpEndpoint::new(ip.dst_addr().into(), tcp.dst_port()),
-            IpEndpoint::new(ip.src_addr().into(), tcp.src_port()),
-        );
-        self.links
-            .iter_mut()
-            .find(|link| link.flow == flow)?
-            .window
-            .reopened(packet)
+        let source = IpEndpoint::new(ip.src_addr().into(), tcp.src_port());
+        let destination = IpEndpoint::new(ip.dst_addr().into(), tcp.dst_port());
+        let flow = if incoming {
+            (destination, source)
+        } else {
+            (source, destination)
+        };
+        self.links.iter_mut().find(|link| link.flow == flow)
     }
 
     async fn send_udp(&self, data: &[u8], endpoint: SocketAddr) -> std::io::Result<usize> {
@@ -1602,7 +1611,8 @@ fn new_socket() -> tcp::Socket<'static> {
         tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
         tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
     );
-    socket.set_congestion_control(tcp::CongestionControl::Cubic);
+    // `tcp_recovery` controls congestion instead.
+    socket.set_congestion_control(tcp::CongestionControl::None);
     socket.set_nagle_enabled(false);
     socket.set_ack_delay(None);
     socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));

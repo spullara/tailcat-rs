@@ -30,7 +30,6 @@ use std::{
     net::Ipv6Addr,
     rc::Rc,
 };
-use tcp_recovery::WindowWatch;
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{BinaryType, Event, MessageEvent, WebSocket};
@@ -593,7 +592,7 @@ struct Link {
     app_closed: bool,
     created: Instant,
     time_wait: Option<Instant>,
-    window: WindowWatch,
+    sender: tcp_recovery::Sender,
 }
 struct Engine {
     key: PrivateKey,
@@ -734,7 +733,7 @@ impl Engine {
                 app_closed: false,
                 created: Instant::now(),
                 time_wait: None,
-                window: WindowWatch::default(),
+                sender: tcp_recovery::Sender::default(),
             },
         );
         Ok((handle, generation))
@@ -851,7 +850,7 @@ impl Engine {
                             app_closed: false,
                             created: Instant::now(),
                             time_wait: None,
-                            window: WindowWatch::default(),
+                            sender: tcp_recovery::Sender::default(),
                         },
                     );
                 }
@@ -861,19 +860,12 @@ impl Engine {
             IpEndpoint::new(ip.dst_addr().into(), tcp.dst_port),
             IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
         );
-        let retransmit = self
-            .links
-            .values_mut()
-            .find(|link| link.flow == flow)
-            .and_then(|link| link.window.reopened(&packet));
         // Browser service exposes only TCP, just like the Go packet filter.
         if self.device.incoming.len() < 256 {
-            self.device.incoming.push_back(packet);
-            if let Some(ack) = retransmit {
-                self.device
-                    .incoming
-                    .extend(std::iter::repeat_n(ack, tcp_recovery::DUPLICATE_ACKS));
+            if let Some(link) = self.links.values_mut().find(|link| link.flow == flow) {
+                link.sender.incoming(sender_time(), &packet);
             }
+            self.device.incoming.push_back(packet);
         }
     }
 
@@ -915,7 +907,22 @@ impl Engine {
         }
         let now = SmolInstant::from_millis(now_ms());
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        let now = sender_time();
+        let mut ready = Vec::new();
         while let Some(packet) = self.device.outgoing.pop_front() {
+            match self
+                .links
+                .values_mut()
+                .find(|link| sends(link.flow, &packet))
+            {
+                Some(link) => link.sender.outgoing(now, packet, &mut ready),
+                None => ready.push(packet),
+            }
+        }
+        for link in self.links.values_mut() {
+            link.sender.poll(now, &mut ready);
+        }
+        for packet in ready {
             if packet.len() < 40 {
                 continue;
             }
@@ -1076,12 +1083,30 @@ fn run_engine(engine: SharedEngine) {
     });
 }
 
+fn sender_time() -> Duration {
+    Duration::from_millis(now_ms() as u64)
+}
+
+fn sends(flow: (IpEndpoint, IpEndpoint), packet: &[u8]) -> bool {
+    let Ok(ip) = Ipv6Packet::new_checked(packet) else {
+        return false;
+    };
+    ip.next_header() == IpProtocol::Tcp
+        && TcpPacket::new_checked(ip.payload()).is_ok_and(|tcp| {
+            flow == (
+                IpEndpoint::new(ip.src_addr().into(), tcp.src_port()),
+                IpEndpoint::new(ip.dst_addr().into(), tcp.dst_port()),
+            )
+        })
+}
+
 fn tcp_socket() -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
         tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
     );
-    socket.set_congestion_control(tcp::CongestionControl::Cubic);
+    // `tcp_recovery` controls congestion instead.
+    socket.set_congestion_control(tcp::CongestionControl::None);
     socket.set_nagle_enabled(false);
     socket.set_ack_delay(None);
     socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
