@@ -87,6 +87,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 x25519-dalek = { version = "2", features = ["reusable_secrets", "static_secrets"] }
 zstd = "0.13"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+quinn-udp = { version = "0.5", default-features = false }
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["time"] }
 

@@ -7,6 +7,7 @@ pub mod handshake;
 pub mod rate_limiter;
 
 mod session;
+pub use session::Session;
 mod timers;
 
 use errors::WireGuardError;
@@ -61,7 +62,7 @@ pub struct Tunn {
     /// The handshake currently in progress
     handshake: handshake::Handshake,
     /// The N_SESSIONS most recent sessions, index is session id modulo N_SESSIONS
-    sessions: [Option<session::Session>; N_SESSIONS],
+    sessions: [Option<Arc<Session>>; N_SESSIONS],
     /// Index of most recently used session
     current: usize,
     /// Queue to store blocked packets
@@ -84,6 +85,8 @@ const HANDSHAKE_INIT_SZ: usize = 148;
 const HANDSHAKE_RESP_SZ: usize = 92;
 const COOKIE_REPLY_SZ: usize = 64;
 const DATA_OVERHEAD_SZ: usize = 32;
+/// The bytes that encryption adds to a packet.
+pub const DATA_OVERHEAD: usize = DATA_OVERHEAD_SZ;
 
 /// Set in the message type of a retried hybrid handshake. It is only a hint,
 /// but it is covered by the message MACs.
@@ -137,7 +140,58 @@ pub enum Packet<'a> {
     PacketData(PacketData<'a>),
 }
 
+/// The receiver index and packet number of a data packet.
+pub fn data_header(packet: &[u8]) -> Option<(u32, u64)> {
+    match Tunn::parse_incoming_packet(packet) {
+        Ok(Packet::PacketData(data)) => Some((data.receiver_idx, data.counter)),
+        _ => None,
+    }
+}
+
 impl Tunn {
+    /// The session of incoming data packets with this receiver index.
+    pub fn session(&self, index: u32) -> Option<&Arc<Session>> {
+        self.sessions[index as usize % N_SESSIONS]
+            .as_ref()
+            .filter(|session| session.receiving_index == index)
+    }
+
+    /// Whether packets can be encrypted now, without a handshake.
+    pub fn is_ready(&self) -> bool {
+        self.sessions[self.current % N_SESSIONS].is_some()
+    }
+
+    /// Like [`Tunn::encapsulate`], but for [`Session::seal`] on another thread.
+    /// Returns the number of the first packet.
+    pub fn reserve(&mut self, packets: &[Vec<u8>]) -> Option<(Arc<Session>, u64)> {
+        let session = self.sessions[self.current % N_SESSIONS].clone()?;
+        let first = session.reserve(packets.len());
+        self.timer_tick(TimerName::TimeLastPacketSent);
+        self.timer_tick(TimerName::TimeLastDataPacketSent);
+        self.tx_bytes += packets.iter().map(Vec::len).sum::<usize>();
+        Some((session, first))
+    }
+
+    /// Finish [`Tunn::decapsulate`] for a packet from [`Session::open`]. Rejects
+    /// replays, and sessions that ended in the meantime.
+    pub fn accept<'a>(
+        &mut self,
+        session: &Arc<Session>,
+        counter: u64,
+        packet: &'a mut [u8],
+    ) -> TunnResult<'a> {
+        let index = session.receiving_index;
+        if !self.session(index).is_some_and(|s| Arc::ptr_eq(s, session)) {
+            return TunnResult::Err(WireGuardError::NoCurrentSession);
+        }
+        if let Err(error) = session.receiving_counter_mark(counter) {
+            return TunnResult::Err(error);
+        }
+        self.set_current_session(index as usize);
+        self.timer_tick(TimerName::TimeLastPacketReceived);
+        self.validate_decapsulated_packet(packet)
+    }
+
     #[inline(always)]
     pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet, WireGuardError> {
         if src.len() < 4 {
@@ -332,7 +386,7 @@ impl Tunn {
 
         // Store new session in ring buffer
         let index = session.local_index();
-        self.sessions[index % N_SESSIONS] = Some(session);
+        self.sessions[index % N_SESSIONS] = Some(Arc::new(session));
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
         self.timer_tick(TimerName::TimeLastPacketSent);
@@ -360,7 +414,7 @@ impl Tunn {
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
-        self.sessions[index] = Some(session);
+        self.sessions[index] = Some(Arc::new(session));
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
         self.timer_tick_session_established(true, index); // New session established, we are the initiator

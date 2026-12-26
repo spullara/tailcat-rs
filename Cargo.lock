@@ -3368,6 +3368,7 @@ dependencies = [
  "portable-atomic",
  "portable-pty",
  "qrcode",
+ "quinn-udp",
  "rand 0.10.2",
  "rand 0.8.8",
  "rand_core 0.6.4",

@@ -7,7 +7,7 @@ mod protocol;
 #[path = "../../src/tcp_recovery.rs"]
 mod tcp_recovery;
 #[path = "../../src/wireguard/mod.rs"]
-#[allow(clippy::all, deprecated, mismatched_lifetime_syntaxes)]
+#[allow(clippy::all, dead_code, deprecated, mismatched_lifetime_syntaxes)]
 mod wireguard;
 
 use anyhow::{Context, Result, anyhow, bail};

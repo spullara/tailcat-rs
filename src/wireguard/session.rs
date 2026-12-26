@@ -181,7 +181,7 @@ impl Session {
     }
 
     /// Returns true if receiving counter is good to use, and marks it as used {
-    fn receiving_counter_mark(&self, counter: u64) -> Result<(), WireGuardError> {
+    pub(super) fn receiving_counter_mark(&self, counter: u64) -> Result<(), WireGuardError> {
         let mut counter_validator = self.receiving_key_counter.lock();
         let ret = counter_validator.mark_did_receive(counter);
         if ret.is_ok() {
@@ -265,6 +265,53 @@ impl Session {
         // After decryption is done, check counter again, and mark as received
         self.receiving_counter_mark(packet.counter)?;
         Ok(ret)
+    }
+
+    /// Take the numbers of the next `count` packets.
+    pub(super) fn reserve(&self, count: usize) -> u64 {
+        self.sending_key_counter
+            .fetch_add(count as u64, Ordering::Relaxed)
+    }
+
+    /// Append `src`, encrypted as the packet with a number from [`Session::reserve`].
+    /// Never use a number twice.
+    pub fn seal(&self, counter: u64, src: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&super::DATA.to_le_bytes());
+        out.extend_from_slice(&self.sending_index.to_le_bytes());
+        out.extend_from_slice(&counter.to_le_bytes());
+        let start = out.len();
+        out.extend_from_slice(src);
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+        let tag = self
+            .sender
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&[]),
+                &mut out[start..],
+            )
+            .unwrap();
+        out.extend_from_slice(tag.as_ref());
+    }
+
+    /// Decrypt a data packet in place. Returns its number and the place of its
+    /// contents, which [`super::Tunn::accept`] must check for a replay.
+    pub fn open(&self, packet: &mut [u8]) -> Option<(u64, std::ops::Range<usize>)> {
+        let (index, counter) = super::data_header(packet)?;
+        if index != self.receiving_index || self.receiving_counter_quick_check(counter).is_err() {
+            return None;
+        }
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+        let contents = self
+            .receiver
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&[]),
+                &mut packet[DATA_OFFSET..],
+            )
+            .ok()?;
+        Some((counter, DATA_OFFSET..DATA_OFFSET + contents.len()))
     }
 
     /// Returns the estimated downstream packet loss for this session

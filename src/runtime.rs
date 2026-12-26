@@ -1,17 +1,19 @@
-//! Native runtime. One task owns the WireGuard peers and userspace TCP stack.
+//! Native runtime. One task owns the WireGuard peers and userspace TCP stack; see
+//! `transport` for the work that runs on other threads.
 //! Application streams are bounded duplex pipes; TCP FIN is propagated independently
 //! in each direction, and drain waits for outstanding packets before shutdown.
 use crate::{
     derp,
     protocol::{self, ConnInfo, MeowInstance, PrivateKey, Region},
     tcp_recovery,
-    wireguard::{Tunn, TunnResult},
+    wireguard::{self, Tunn, TunnResult},
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use crypto_box::{
     PublicKey as BoxPublic, SalsaBox, SecretKey as BoxSecret,
     aead::{Aead, AeadCore, OsRng},
 };
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesOrdered};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -26,7 +28,10 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -39,11 +44,13 @@ use tokio_util::sync::CancellationToken;
 
 mod clients;
 mod datagram;
+mod transport;
 use clients::{Admission, CLIENT_IDLE_TIMEOUT, DormantClient, describe_connection};
 pub use clients::{AllowClient, KeySet};
 pub use datagram::{
     AcceptedConnection, DatagramStream, Listener, UdpForwardHandler, UdpHandler, UdpPortHandler,
 };
+use transport::{Datagrams, MAX_BATCHES, Opened, Outgoing, Sealed, UdpPort};
 pub type TcpHandler =
     Arc<dyn Fn(DuplexStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 /// Authenticated metadata available while a service handler runs.
@@ -75,23 +82,30 @@ pub fn connection_env() -> HashMap<String, String> {
 type PortHandler = Arc<dyn Fn(u16) -> Option<TcpHandler> + Send + Sync>;
 type ForwardHandler = Arc<dyn Fn(SocketAddr) -> Option<TcpHandler> + Send + Sync>;
 const BUFFER_SIZE: usize = 256 * 1024;
+// The TCP buffers limit a stream to one buffer per round trip. Larger ones for
+// the first connections make these fast without using much memory for many.
+const FAST_BUFFER_SIZE: usize = 1024 * 1024;
+const FAST_CONNECTIONS: usize = 16;
 // A TCP window can arrive as a burst of encrypted UDP packets. Small socket
 // defaults drop these bursts before the actor can receive them.
 const UDP_RECEIVE_BUFFER_SIZE: usize = 512 * 1024;
 // Kernels often limit the socket buffer to less than one TCP window, so also
-// queue datagrams here while the actor works. This holds at most 4 MiB.
-const DATAGRAM_QUEUE: usize = 2048;
+// queue datagrams here while the actor works, up to this many bytes.
+const DATAGRAM_QUEUE: usize = 4 << 20;
 const MAX_DATAGRAM: usize = 2048;
-// Packets handled between two runs of the network stack.
+// Most messages handled between two runs of the network stack.
 const RECEIVE_BATCH: usize = 64;
+const ACK_PACKETS: usize = 32;
+// Decrypted batches handled between two runs of the network stack.
+const OPENED_BATCHES: usize = 8;
 const PACKET_BUFFER: usize = 65536 + 128;
 const DIRECT_PATH_LIFETIME: Duration = Duration::from_secs(15);
 // Each stack serves a single tunnel, so old duplicates are very unlikely. Five
 // seconds still answers retransmissions of the peer's FIN.
 const TIME_WAIT: Duration = Duration::from_secs(5);
 const MAX_PEERS: usize = 1024;
-// Each stream has two TCP buffers and two bounded application buffers (1 MiB).
-// Include half-open connections in this budget so SYN floods cannot allocate GiB.
+// Each stream has two TCP buffers, two bounded application buffers, and a copy of
+// its unacknowledged data. Include half-open connections in this limit.
 const MAX_CONNECTIONS: usize = 256;
 const MAX_CANDIDATES: usize = 32;
 const MAX_PENDING_PINGS: usize = 128;
@@ -484,6 +498,10 @@ struct Peer {
     received: u64,
 }
 impl Peer {
+    fn uses(&self, source: SocketAddr) -> bool {
+        self.direct.is_some_and(|(endpoint, _)| endpoint == source)
+            || self.candidates.contains(&source)
+    }
     fn direct_endpoint(&self) -> Option<SocketAddr> {
         self.direct
             .filter(|(_, when)| when.elapsed() < DIRECT_PATH_LIFETIME)
@@ -525,8 +543,11 @@ struct Actor {
     listeners: HashMap<(bool, u16), mpsc::Sender<(AcceptedConnection, ConnectionInfo)>>,
     cancel: CancellationToken,
     relay: derp::DerpConnection,
-    udp: Arc<UdpSocket>,
-    udp6: Option<Arc<UdpSocket>>,
+    udp: Arc<UdpPort>,
+    udp6: Option<Arc<UdpPort>>,
+    /// Batches for the direct path, and the end that `run` gives to its sender.
+    direct: mpsc::Sender<Sealed>,
+    direct_queue: Option<mpsc::Receiver<Sealed>>,
     /// Signalled when an application reads or writes a stream.
     wakeup: Arc<Wakeup>,
     packet_buffer: Vec<u8>,
@@ -565,13 +586,16 @@ impl Actor {
         server: Option<ConnInfo>,
     ) -> Result<(Self, Handle)> {
         let relay = derp::connect(&key, &region, config.is_some()).await?;
-        let udp = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+        let udp = UdpSocket::bind("0.0.0.0:0").await?;
         configure_udp_receive_buffer(&udp).context("configure IPv4 UDP receive buffer")?;
         let port = udp.local_addr()?.port();
-        let udp6 = bind_udp6(port).ok().map(Arc::new);
+        let udp6 = bind_udp6(port).ok();
         if let Some(socket) = &udp6 {
             configure_udp_receive_buffer(socket).context("configure IPv6 UDP receive buffer")?;
         }
+        let udp = Arc::new(UdpPort::new(udp)?);
+        let udp6 = udp6.map(UdpPort::new).transpose()?.map(Arc::new);
+        let (direct, direct_queue) = mpsc::channel(MAX_BATCHES);
         let relay_only = std::env::var("TS_DEBUG_ALWAYS_USE_DERP").is_ok_and(|value| {
             matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
         });
@@ -637,6 +661,8 @@ impl Actor {
             relay,
             udp,
             udp6,
+            direct,
+            direct_queue: Some(direct_queue),
             wakeup: Arc::default(),
             packet_buffer: vec![0; PACKET_BUFFER],
             endpoints,
@@ -706,14 +732,25 @@ impl Actor {
         let mut interval = tokio::time::interval(Duration::from_millis(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // `queue` stays here so that the channel is open without any receiver.
-        let (queue, mut datagrams) = mpsc::channel(DATAGRAM_QUEUE);
+        let (queue, mut datagrams) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let mut sender = tokio::spawn(transport::send_batches(
+            self.direct_queue.take().unwrap(),
+            self.udp.clone(),
+            self.udp6.clone(),
+            self.relay.outgoing.clone(),
+        ));
         let mut receivers = tokio::task::JoinSet::new();
         if !self.relay_only {
             for socket in std::iter::once(&self.udp).chain(&self.udp6) {
-                receivers.spawn(receive_datagrams(socket.clone(), queue.clone()));
+                receivers.spawn(receive_datagrams(
+                    socket.clone(),
+                    queue.clone(),
+                    queued.clone(),
+                ));
             }
         }
-        let mut batch = Vec::with_capacity(RECEIVE_BATCH);
+        let mut opening = FuturesOrdered::new();
         let wakeup = self.wakeup.clone();
         loop {
             tokio::select! {
@@ -727,9 +764,24 @@ impl Actor {
                         self.incoming(key, data, None).await;
                     }
                 }
-                _ = datagrams.recv_many(&mut batch, RECEIVE_BATCH) => {
-                    for (data, source) in batch.drain(..) {
-                        self.udp_packet(&data, source).await;
+                Some(opened) = opening.next(), if !opening.is_empty() => {
+                    self.opened(opened).await;
+                    // Answer everything that has arrived at once.
+                    for _ in 1..OPENED_BATCHES {
+                        let Some(Some(opened)) = opening.next().now_or_never() else { break };
+                        self.opened(opened).await;
+                    }
+                }
+                Some(batch) = datagrams.recv(), if opening.len() < MAX_BATCHES => {
+                    let mut next = Some(batch);
+                    let mut handled = 0;
+                    while let Some(batch) = next {
+                        queued.fetch_sub(batch.data.len(), Ordering::Relaxed);
+                        self.datagrams(batch, &mut opening).await;
+                        handled += 1;
+                        next = (handled < RECEIVE_BATCH && opening.len() < MAX_BATCHES)
+                            .then(|| datagrams.try_recv().ok())
+                            .flatten();
                     }
                 }
                 _ = wakeup.0.notified() => {}
@@ -739,6 +791,57 @@ impl Actor {
             // Under load some branch is always ready. Let other tasks run.
             tokio::task::yield_now().await;
         }
+        // Let the last packets leave.
+        self.direct = mpsc::channel(1).0;
+        let _ = tokio::time::timeout(Duration::from_millis(100), &mut sender).await;
+        sender.abort();
+    }
+    /// Decrypt data packets of an established session in parallel, and handle
+    /// everything else now.
+    async fn datagrams(
+        &mut self,
+        batch: Datagrams,
+        opening: &mut FuturesOrdered<BoxFuture<'static, Option<Opened>>>,
+    ) {
+        let mut indexes = batch
+            .data
+            .chunks(batch.size)
+            .map(|datagram| wireguard::data_header(datagram).map(|(index, _)| index));
+        let index = indexes.next().flatten();
+        if let Some(index) = index
+            && !self.relay_only
+            && indexes.all(|other| other == Some(index))
+            && let Some((key, session)) = self.peers.iter().find_map(|(key, peer)| {
+                let session = peer.tunnel.session(index)?;
+                peer.uses(batch.source).then(|| (*key, session.clone()))
+            })
+        {
+            opening.push_back(transport::open(key, session, batch));
+            return;
+        }
+        for datagram in batch.data.chunks(batch.size) {
+            self.udp_packet(datagram, batch.source).await;
+        }
+    }
+    async fn opened(&mut self, opened: Option<Opened>) {
+        let Some(mut opened) = opened else { return };
+        let address = protocol::tc_addr_for_key(&opened.key).octets();
+        for (counter, range) in opened.packets {
+            let Some(peer) = self.peers.get_mut(&opened.key) else {
+                return;
+            };
+            let packet = &mut opened.data[range];
+            if let TunnResult::WriteToTunnelV6(packet, _) =
+                peer.tunnel.accept(&opened.session, counter, packet)
+                && packet.len() >= 40
+                && (self.config.is_none() || packet[8..24] == address)
+            {
+                let packet = packet.to_vec();
+                self.receive_ip(packet);
+            }
+        }
+        // Send packets that waited for this session.
+        self.peer_packet(opened.key, Vec::new(), None).await;
     }
     async fn command(&mut self, command: Command) {
         match command {
@@ -797,7 +900,7 @@ impl Actor {
                     let _ = result.send(Err(anyhow!("too many connections")));
                     return;
                 }
-                let mut socket = new_socket();
+                let mut socket = new_socket(self.links.len());
                 let port = self.next_port;
                 self.next_port = if port == u16::MAX { 32768 } else { port + 1 };
                 let target =
@@ -1069,7 +1172,7 @@ impl Actor {
                                 .and_then(|f| f(from_ipv6(SocketAddr::new(dest.into(), port))))
                         };
                         if let Some(handler) = handler {
-                            let mut socket = new_socket();
+                            let mut socket = new_socket(self.links.len());
                             if socket.listen(IpEndpoint::new(dest.into(), port)).is_ok() {
                                 let (app, pipe) = tokio::io::duplex(BUFFER_SIZE);
                                 let socket = self.sockets.add(socket);
@@ -1100,6 +1203,13 @@ impl Actor {
         }
         self.device.incoming.push_back(packet);
     }
+    async fn send_batch(&mut self, batch: Outgoing) {
+        if let Some(peer) = self.peers.get_mut(&batch.key)
+            && let Some(sealed) = batch.seal(&mut peer.tunnel)
+        {
+            let _ = self.direct.send(sealed).await;
+        }
+    }
     async fn send_packet(&self, key: [u8; 32], packet: Vec<u8>) {
         if let Some(endpoint) = self.peers.get(&key).and_then(Peer::direct_endpoint)
             && self.send_udp(&packet, endpoint).await.is_ok()
@@ -1113,10 +1223,11 @@ impl Actor {
     async fn tick(&mut self) {
         self.expire_udp();
         let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
-        // A peer grows its congestion window for each acknowledgement, so do not
-        // answer a whole batch at once. RFC 5681 asks for one per two segments.
+        // One acknowledgement for many packets lets the peer send its next ones as
+        // a batch. Older versions grow their window by the number they receive, so
+        // do not wait for all packets.
         while !self.device.incoming.is_empty() {
-            for _ in 0..2 {
+            for _ in 0..ACK_PACKETS {
                 self.iface
                     .poll_ingress_single(now, &mut self.device, &mut self.sockets);
             }
@@ -1141,18 +1252,39 @@ impl Actor {
             link.sender.poll(now, &mut ready);
         }
         let mut buf = std::mem::take(&mut self.packet_buffer);
-        for packet in ready {
+        let mut batch: Option<Outgoing> = None;
+        for mut packet in ready {
             if packet.len() < 40 {
                 continue;
             }
             let target = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap());
             let key = self.server.or_else(|| self.addresses.get(&target).copied());
             if let Some(key) = key
+                && let Some(peer) = self.peers.get(&key)
+                && let Some(endpoint) = peer.direct_endpoint()
+                && peer.tunnel.is_ready()
+            {
+                if let Some(current) = &mut batch {
+                    match current.add(&key, endpoint, packet) {
+                        None => continue,
+                        Some(rejected) => packet = rejected,
+                    }
+                }
+                let next = Outgoing::new(key, endpoint, packet);
+                if let Some(full) = batch.replace(next) {
+                    self.send_batch(full).await;
+                }
+                continue;
+            }
+            if let Some(key) = key
                 && let Some(peer) = self.peers.get_mut(&key)
                 && let TunnResult::WriteToNetwork(b) = peer.tunnel.encapsulate(&packet, &mut buf)
             {
                 self.send_packet(key, b.to_vec()).await;
             }
+        }
+        if let Some(batch) = batch {
+            self.send_batch(batch).await;
         }
         self.packet_buffer = buf;
         if self.last_timers.elapsed() >= Duration::from_millis(250) {
@@ -1443,9 +1575,7 @@ impl Actor {
             let keys = self
                 .peers
                 .iter()
-                .filter(|(_, p)| {
-                    p.direct.is_some_and(|(ep, _)| ep == source) || p.candidates.contains(&source)
-                })
+                .filter(|(_, peer)| peer.uses(source))
                 .map(|(k, _)| *k)
                 .collect::<Vec<_>>();
             // DERP-authenticated registration bounds this trial set. BoringTun
@@ -1535,16 +1665,25 @@ impl std::task::Wake for Wakeup {
 }
 
 /// Empty the socket as fast as possible, whatever the actor is doing. Drops
-/// datagrams when the queue is full, as the kernel would.
-async fn receive_datagrams(socket: Arc<UdpSocket>, queue: mpsc::Sender<(Vec<u8>, SocketAddr)>) {
-    let mut buffer = [0; MAX_DATAGRAM];
+/// datagrams when too many are queued, as the kernel would.
+async fn receive_datagrams(
+    port: Arc<UdpPort>,
+    queue: mpsc::UnboundedSender<Datagrams>,
+    queued: Arc<AtomicUsize>,
+) {
+    let mut buffers = port.receive_buffers();
     loop {
-        match socket.recv_from(&mut buffer).await {
-            Ok((length, source)) => {
-                let _ = queue.try_send((buffer[..length].to_vec(), source));
+        let result = port.receive(&mut buffers, |datagrams| {
+            let length = datagrams.data.len();
+            if queued.fetch_add(length, Ordering::Relaxed) > DATAGRAM_QUEUE
+                || queue.send(datagrams).is_err()
+            {
+                queued.fetch_sub(length, Ordering::Relaxed);
             }
-            // For example an ICMP error for an earlier datagram.
-            Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+        });
+        // For example an ICMP error for an earlier datagram.
+        if result.await.is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 }
@@ -1606,10 +1745,15 @@ fn bind_udp6(port: u16) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
-fn new_socket() -> tcp::Socket<'static> {
+fn new_socket(connections: usize) -> tcp::Socket<'static> {
+    let buffer = if connections < FAST_CONNECTIONS {
+        FAST_BUFFER_SIZE
+    } else {
+        BUFFER_SIZE
+    };
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
-        tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
+        tcp::SocketBuffer::new(vec![0; buffer]),
+        tcp::SocketBuffer::new(vec![0; buffer]),
     );
     // `tcp_recovery` controls congestion instead.
     socket.set_congestion_control(tcp::CongestionControl::None);
