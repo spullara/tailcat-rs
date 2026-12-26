@@ -21,6 +21,9 @@ use tokio::{
     task::JoinSet,
 };
 pub const PORT: u16 = 5201;
+/// How long a client may be silent before the server ends its test. A client
+/// pings during a test, and then has only its last report to send.
+const CLIENT_SILENCE: Duration = Duration::from_secs(15);
 pub fn direction_name(dir: &str) -> &str {
     match dir {
         "up" => "client -> server",
@@ -154,6 +157,13 @@ struct Active {
     proto: String,
     tx: mpsc::Sender<(usize, Data)>,
 }
+/// Lets the next test start when dropped.
+struct Release<'a>(&'a Mutex<Option<Active>>);
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
 #[derive(Default)]
 pub struct Server {
     active: Mutex<Option<Active>>,
@@ -252,13 +262,7 @@ impl Server {
             .await?;
             return Ok(());
         }
-        struct Release<'a>(&'a Mutex<Option<Active>>);
-        impl Drop for Release<'_> {
-            fn drop(&mut self) {
-                *self.0.lock().unwrap() = None;
-            }
-        }
-        let _release = Release(&self.active);
+        let release = Release(&self.active);
         message(reader.get_mut(), json!({"type":"ok","id":id})).await?;
         let data = tokio::time::timeout(Duration::from_secs(15), async {
             let mut data: Vec<Option<Data>> = (0..params.streams).map(|_| None).collect();
@@ -276,7 +280,7 @@ impl Server {
         message(reader.get_mut(), json!({"type":"ready"})).await?;
         let result = tokio::time::timeout(
             Duration::from_secs(630),
-            run(reader, params, id, data, true, false),
+            run(reader, params, id, data, Some(release), false),
         )
         .await??;
         let peer = crate::runtime::CONNECTION_INFO
@@ -452,9 +456,10 @@ async fn run(
     p: Params,
     id: String,
     data: Vec<Data>,
-    server: bool,
+    mut release: Option<Release<'_>>,
     progress: bool,
 ) -> Result<Value> {
+    let server = release.is_some();
     let start = Instant::now();
     let id = hex::decode(id)?;
     let (done_tx, done) = watch::channel(None);
@@ -529,6 +534,7 @@ async fn run(
         Duration::from_nanos(p.interval.max(100_000_000)),
     );
     let mut previous = (0, 0);
+    let mut heard = tokio::time::Instant::now();
     loop {
         if p.sends(server) && senders.is_empty() && local_sent.is_none() {
             let stats = combine(&sent);
@@ -545,20 +551,26 @@ async fn run(
             local_received = Some(stats);
         }
         if (!p.sends(server) || (local_sent.is_some() && peer_received.is_some()))
-            && (!p.sends(!server) || (local_received.is_some() && peer_sent.is_some()))
+            && (!p.sends(!server) || local_received.is_some())
         {
-            break;
+            // Only the client's last report can be missing, and the client may
+            // be gone. Do not let that hold up the next test.
+            release.take();
+            if !p.sends(!server) || peer_sent.is_some() {
+                break;
+            }
         }
         tokio::select! {
             result = senders.join_next(), if !senders.is_empty() => { sent.push(result.unwrap()??); },
             result = receivers.join_next(), if !receivers.is_empty() => { received.push(result.unwrap()??); },
-            m = read_message(&mut control) => { let m = m?; match m["type"].as_str().unwrap_or("") {
+            m = read_message(&mut control) => { let m = m?; heard = tokio::time::Instant::now(); match m["type"].as_str().unwrap_or("") {
                 "ping" => message(control.get_mut(),json!({"type":"pong","t":m["t"]})).await?,
                 "pong" => { if let Some((stamp,at)) = pending_ping.take() && m["t"].as_u64() == Some(stamp) { let at: Instant = at; rtts.push(at.elapsed().as_nanos() as u64); } },
                 "done" => { peer_sent = Some(serde_json::from_value::<Stats>(m["stats"].clone())?); let _ = done_tx.send(Some(Instant::now())); },
                 "result" => peer_received = Some(serde_json::from_value::<Stats>(m["stats"].clone())?),
                 "error" => bail!("perf: {}",m["error"]), _ => {},
             } },
+            _ = tokio::time::sleep_until(heard + CLIENT_SILENCE), if server => bail!("the client stopped responding"),
             _ = ping.tick(), if !server => { if pending_ping.is_none() { let stamp = now_ns(); pending_ping = Some((stamp,Instant::now())); message(control.get_mut(),json!({"type":"ping","t":stamp})).await?; } },
             _ = report.tick(), if progress && p.interval > 0 => {
                 let totals = (send_counter.load(Ordering::Relaxed),receive_counter.load(Ordering::Relaxed));
@@ -615,7 +627,7 @@ pub async fn run_client(client: &Client, p: Params, progress: bool) -> Result<Va
             } }
             Ok::<_,anyhow::Error>(())
         }).await??;
-        run(control,p,id,data,false,progress).await
+        run(control,p,id,data,None,progress).await
     }).await?
 }
 
