@@ -18,7 +18,7 @@ repository starts at version `0.1.0`, independent of upstream Go releases.
 [`tailcat` version `0.1.0`](https://crates.io/crates/tailcat/0.1.0) was published
 to crates.io on 2026-09-03. The one-time local publication is complete; users
 can install it with `cargo install tailcat --locked`. Version `0.1.0` cannot
-be republished, so the next CI release must use a new version such as `0.1.1`.
+be republished, so each CI release must use a new version.
 
 The GitHub workflow and crates.io trusted publisher are configured for OIDC,
 with no stored registry secret or API-token fallback. Registration was created
@@ -77,10 +77,10 @@ After setup and validation, an explicit non-dry manual run must select a tag
 whose version matches the package:
 
 ```sh
-gh workflow run publish-crate.yml --ref v0.1.1 -f dry_run=false
+gh workflow run publish-crate.yml --ref v0.2.0 -f dry_run=false
 ```
 
-Replace `v0.1.1` with an unpublished release tag. Uploads from branches or
+Replace `v0.2.0` with an unpublished release tag. Uploads from branches or
 mismatched tags are rejected. Do not reuse a version that is already published; bump the
 manifest version and create a new tag instead.
 
@@ -92,12 +92,19 @@ publication to that suppressed release event.
 
 ## Prepare and publish a release
 
-1. Update `Cargo.toml` to a new version (`0.1.1` after the published `0.1.0`)
-   before tagging, update `wasm/Cargo.toml` as appropriate, refresh the
-   corresponding lockfile package records, and review the release changes.
+1. Update `Cargo.toml` to a new version before tagging, add a section with the
+   same version to [CHANGELOG.md](CHANGELOG.md) for the GitHub release, update
+   `wasm/Cargo.toml` as appropriate, refresh the corresponding lockfile package
+   records, and review the release changes.
    Check that the [Test workflow](.github/workflows/test.yml) is green
    on the intended commit. It runs native Rust checks on Linux, macOS, and
-   Windows plus a Rust/WASM browser build.
+   Windows, the optimized transport checks on Linux, and a Rust/WASM browser build.
+   Then build all release packages without publishing them:
+
+   ```sh
+   gh workflow run release.yml --ref main
+   ```
+
 2. Run the optional [External interoperability workflow](.github/workflows/interop.yml)
    or the equivalent local commands below. It fetches the pinned Go reference
    outside this checkout; no Go source belongs in the release repository.
@@ -106,18 +113,18 @@ publication to that suppressed release event.
    public key. The script creates a local tag and does not push it:
 
    ```sh
-   ./tag.sh v0.1.1
+   ./tag.sh v0.2.0
    ```
 
 4. Push the tag to start publication:
 
    ```sh
-   git push origin v0.1.1
+   git push origin v0.2.0
    ```
 
 5. Inspect both workflows, the crates.io version, GitHub release assets,
    checksums, and container manifest. After registry publication, check
-   `cargo install tailcat --locked --version 0.1.1` with the released version.
+   `cargo install tailcat --locked --version 0.2.0` with the released version.
    Verify installation and execution on the supported platforms.
 
 ## Artifacts and toolchains
@@ -148,7 +155,7 @@ builds report the package version. A tag alone does not update either manifest.
 ## Containers
 
 The workflow publishes images for `linux/amd64` and `linux/arm64` at
-`ghcr.io/spullara/tailcat-rs`, with the release tag (for example `v0.1.1`) and
+`ghcr.io/spullara/tailcat-rs`, with the release tag (for example `v0.2.0`) and
 `latest`. [Dockerfile.release](Dockerfile.release) consumes the compiled static
 Linux binaries and uses a distroless nonroot runtime. Mount a volume at
 `/home/nonroot` to persist identity and cache state.

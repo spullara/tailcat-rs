@@ -13,7 +13,8 @@ userspace; no root access, TUN device, or host route changes are required.
 This repository contains the Rust library and CLI, native SSH/SFTP services,
 a WebAssembly implementation, and browser JavaScript assets. The executable
 and Rust crate are both named **`tailcat`**; the repository is **`tailcat-rs`**.
-[Version `0.1.0`](https://crates.io/crates/tailcat/0.1.0) is available on crates.io.
+Releases are on [crates.io](https://crates.io/crates/tailcat); see the
+[changelog](CHANGELOG.md) for changes and upgrade notes.
 
 This is an independent port, not a Tailscale-maintained release. It was extracted
 from the Rust port in
@@ -65,7 +66,8 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-features --all-targets -- -D warnings
 ```
 
-These checks use Rust and local fixtures. Optional cross-implementation tests
+These checks use Rust and local fixtures. `make test-transport` also checks an
+optimized build for stream stalls, a UDP flood, and a minimum speed. Optional cross-implementation tests
 fetch the pinned external Go reference into a temporary checkout and require
 Python 3, Git, and Go 1.27:
 
@@ -289,7 +291,8 @@ tailcat forward tcADDRESS 3001:172.23.52.30:3001
 New server addresses include a WireGuard pre-shared key (PSK).
 `serve --psk=false` and `genkey --psk=false` disable it. Saved keys remember
 their PSK choice; older saved keys remain usable without a PSK. An explicit
-`serve --psk=true` requires a PSK in the saved key.
+`serve --psk=true` requires a PSK in the saved key. Version `0.1.0` clients cannot
+connect to an address that has a PSK.
 
 `serve --hybrid` adds a post-quantum ML-KEM-768 exchange to the WireGuard
 handshake. It is experimental, and clients older than this feature reject the
@@ -471,8 +474,7 @@ Cargo, the Makefile, and the Nix flake build Rust. Tagged releases package the
 `tailcat` executable for Linux, macOS, and Windows and publish containers to
 `ghcr.io/spullara/tailcat-rs`. A separate [crate publishing workflow](.github/workflows/publish-crate.yml)
 validates the Cargo package and uses GitHub OIDC trusted publishing for matching
-version tags. The trusted publisher is registered on crates.io, and version
-`0.1.0` is published. Subsequent CI releases use short-lived credentials without
+version tags. The trusted publisher is registered on crates.io. CI releases use short-lived credentials without
 a GitHub registry secret; the first CI publishing run will verify the OIDC
 exchange. Manual runs default to a dry run. See [RELEASING.md](RELEASING.md)
 for configuration and commands.

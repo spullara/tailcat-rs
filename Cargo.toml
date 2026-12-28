@@ -1,6 +1,6 @@
 [package]
 name = "tailcat"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Control-plane-free TCP over WireGuard and DERP"
@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["wireguard", "networking", "tcp", "tunnel", "cli"]
 categories = ["command-line-utilities", "network-programming"]
 publish = ["crates-io"]
-include = ["src/**", "examples/**", "docs/**", "README.md", "RELEASING.md", "LICENSE", "SECURITY.md", "THIRD_PARTY_NOTICES.md", "tailcat.png"]
+include = ["src/**", "examples/**", "docs/**", "README.md", "CHANGELOG.md", "RELEASING.md", "LICENSE", "SECURITY.md", "THIRD_PARTY_NOTICES.md", "tailcat.png"]
 autobins = false
 default-run = "tailcat"
 
