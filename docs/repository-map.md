@@ -67,7 +67,7 @@ required for upload; manual runs default to a dry run. The upload job uses
 GitHub OIDC in the `crates-io` environment and exchanges its identity for a
 short-lived crates.io credential. There is no stored registry-secret fallback.
 Trusted-publisher registration requires the initial `0.1.0` publication to be
-done locally; subsequent CI versions must be new, such as `0.1.1`. Dry runs do
+done locally; subsequent CI versions must be new. Dry runs do
 not test the OIDC exchange. See
 [RELEASING.md](../RELEASING.md#cratesio-setup) for setup and commands.
 
@@ -210,6 +210,12 @@ all four file modes, and symlink confinement. Targeted runtime tests cover
 invalid SYN allocation, pending-flow deduplication, endpoint/ping bounds,
 relay backpressure, authenticated endpoint promotion, and unread TCP data
 surviving a completed close handshake. Binaries and examples are also compiled.
+
+[tests/transport.rs](../tests/transport.rs) checks the transport end to end:
+simultaneous streams must not stall, a UDP flood must not block other tasks, and
+one stream must keep a minimum speed. The last two are ignored by default.
+`make test-transport` runs all three with an optimized build, and the stream check
+a second time through the relay. CI does the same on Linux.
 
 ### Optional external interoperability
 
