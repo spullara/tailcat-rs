@@ -148,37 +148,41 @@ fn plausible(datagram: &[u8]) -> bool {
 }
 
 /// `quinn-udp` forbids fragmentation, because QUIC finds the path MTU itself.
-/// WireGuard does not, so go back to the system's default.
+/// WireGuard does not, so go back to the system's defaults. Otherwise full packets
+/// do not fit on paths such as another tunnel.
 #[cfg(target_os = "linux")]
 fn allow_fragmentation(socket: &UdpSocket) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    let (level, option, value) = if socket.local_addr()?.is_ipv4() {
-        (
+    let set = |level, option, value: libc::c_int| {
+        // SAFETY: the descriptor is open, and `value` outlives the call.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                (&raw const value).cast(),
+                size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    if socket.local_addr()?.is_ipv4() {
+        set(
             libc::IPPROTO_IP,
             libc::IP_MTU_DISCOVER,
             libc::IP_PMTUDISC_WANT,
         )
     } else {
-        (
+        set(
             libc::IPPROTO_IPV6,
             libc::IPV6_MTU_DISCOVER,
             libc::IPV6_PMTUDISC_WANT,
-        )
-    };
-    // SAFETY: the descriptor is open, and `value` is a C int that outlives the call.
-    let result = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            level,
-            option,
-            (&raw const value).cast(),
-            size_of_val(&value) as libc::socklen_t,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+        )?;
+        set(libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 0)
     }
 }
 
