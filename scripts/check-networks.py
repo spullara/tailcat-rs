@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check direct streams on simulated networks that reorder or lose packets.
+"""Check direct streams on difficult simulated networks.
 
 Every run has its own Linux network namespace, so this needs `unshare`, `ip`, and
 `tc` with netem, but no root access where user namespaces are allowed. Failures
@@ -7,6 +7,8 @@ that it must find:
 
 - jitter without loss makes a stream slower than half of its normal speed
 - recovery from real loss stops, with or without jitter
+- full packets leave the direct path when they are larger than its packet limit,
+  as on a path through another tunnel; status output still calls it direct
 - data that crosses such a network is incomplete, changed, or never ends
 """
 
@@ -27,7 +29,7 @@ import time
 DELAY = "delay 38ms"
 QUEUE = "limit 100000"
 # Name, netem settings for each direction, and the lowest speed: a share of the
-# speed without jitter, or Mbit/s. Loss makes single runs vary a lot.
+# speed without jitter, or Mbit/s.
 SPEED_CASES = [
     ("no jitter", f"{DELAY} {QUEUE}", None, 40.0),
     ("0.3 ms jitter", f"{DELAY} 0.3ms {QUEUE}", 0.5, None),
@@ -35,12 +37,30 @@ SPEED_CASES = [
     ("2% reordered", f"{DELAY} {QUEUE} reorder 2%", 0.25, None),
     ("1% loss", f"{DELAY} {QUEUE} loss 1%", None, 8.0),
     ("1% loss, 0.3 ms jitter", f"{DELAY} 0.3ms {QUEUE} loss 1%", None, 5.0),
+    ("1280-byte limit, IPv4", f"{DELAY} {QUEUE}", 0.5, None),
+    ("1280-byte limit, IPv6", f"{DELAY} {QUEUE}", 0.5, None),
 ]
+# The IP version to use with the lowest packet limit that IPv6 permits.
+SMALL_PACKETS = {"1280-byte limit, IPv4": 4, "1280-byte limit, IPv6": 6}
+# The TCP payload of a full tailcat packet.
+SEGMENT = 1220
+# An early loss makes about one run in twelve slow, so repeat those cases more.
+LOSS_RUNS = 3
 COPY_NETWORK = f"{DELAY} 3ms {QUEUE} loss 1%"
 COPY_BYTES = 8 << 20
 
 
-def set_up_network(netem):
+def datagrams_sent(version):
+    """UDP datagrams that this namespace sent with one IP version."""
+    if version == 6:
+        counters = dict(line.split() for line in Path("/proc/net/snmp6").open())
+        return int(counters["Udp6OutDatagrams"])
+    names, values = (line.split() for line in Path("/proc/net/snmp").open()
+                     if line.startswith("Udp:"))
+    return int(values[names.index("OutDatagrams")])
+
+
+def set_up_network(netem, small_packets):
     for command in (
         "ip link set lo up",
         # Tailcat needs a default route and an address that is not loopback.
@@ -51,6 +71,10 @@ def set_up_network(netem):
         f"tc qdisc add dev lo root netem {netem}",
     ):
         subprocess.run(command.split(), check=True)
+    if small_packets:
+        subprocess.run("ip link set lo mtu 1280".split(), check=True)
+    if small_packets == 4:
+        subprocess.run("ip -6 addr flush dev lo".split(), check=True)
 
 
 def wait_for_address(log):
@@ -65,7 +89,7 @@ def wait_for_address(log):
 
 def run_inside(args):
     """Run one case in the namespace and print its result as JSON."""
-    set_up_network(args.netem)
+    set_up_network(args.netem, args.small_packets)
     with tempfile.TemporaryDirectory() as home:
         log, copy = Path(home, "log"), Path(home, "copy")
         environment = os.environ | {"HOME": home, "TS_DEBUG_TAILCAT_LOCAL_DERP": "1"}
@@ -82,6 +106,7 @@ def run_inside(args):
         try:
             address = wait_for_address(log)
             if args.inside == "speed":
+                before = datagrams_sent(args.small_packets)
                 client = subprocess.run(
                     [args.binary, "--key=new", "--json", "perf",
                      f"--time={args.seconds}s", "--interval=0", address],
@@ -99,6 +124,12 @@ def run_inside(args):
                 if not report["path"]["direct"]:
                     sys.exit("the path was not direct")
                 received = report["serverReceived"]
+                # A batch counts once, but such large packets cannot be in a batch.
+                if args.small_packets:
+                    direct = datagrams_sent(args.small_packets) - before
+                    if direct < 0.9 * received["bytes"] / SEGMENT:
+                        sys.exit(f"only {direct} datagrams used the direct path "
+                                 f"for {received['bytes']} bytes")
                 result = received["bytes"] * 8000 / received["duration"]  # From nanoseconds.
             else:
                 data = random.Random(args.seed).randbytes(COPY_BYTES)
@@ -125,12 +156,12 @@ def run_inside(args):
     print(json.dumps(result))
 
 
-def run_case(args, kind, netem, seed):
+def run_case(args, kind, netem, small_packets, seed):
     user = [] if os.geteuid() == 0 else ["--map-root-user"]
     run = subprocess.run(
         ["unshare", *user, "--net", sys.executable, __file__, "--inside", kind,
          "--netem", netem, "--seed", str(seed), "--binary", args.binary,
-         "--seconds", str(args.seconds)],
+         "--seconds", str(args.seconds), "--small-packets", str(small_packets)],
         capture_output=True,
         text=True,
     )
@@ -142,11 +173,12 @@ def run_case(args, kind, netem, seed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", default="target/release/tailcat")
-    parser.add_argument("--runs", type=int, default=5, help="parallel runs of each case")
+    parser.add_argument("--runs", type=int, default=5, help="parallel runs of each case; three times more with loss")
     parser.add_argument("--seconds", type=int, default=8)
     parser.add_argument("--output", type=Path, help="also write the results as JSON")
     parser.add_argument("--inside", choices=["speed", "copy"], help=argparse.SUPPRESS)
     parser.add_argument("--netem", help=argparse.SUPPRESS)
+    parser.add_argument("--small-packets", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--seed", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.binary = str(Path(args.binary).resolve())
@@ -154,21 +186,27 @@ def main():
         return run_inside(args)
 
     results, passed, normal = [], True, None
-    with ThreadPoolExecutor(args.runs) as pool:
-        def repeat(kind, netem):
-            return sorted(pool.map(lambda seed: run_case(args, kind, netem, seed), range(args.runs)))
+    with ThreadPoolExecutor(args.runs * LOSS_RUNS) as pool:
+        def repeat(kind, netem, small_packets=0):
+            runs = args.runs * (LOSS_RUNS if kind == "speed" and "loss" in netem else 1)
+            return sorted(pool.map(
+                lambda seed: run_case(args, kind, netem, small_packets, seed), range(runs)))
 
         for name, netem, share, floor in SPEED_CASES:
-            speeds = repeat("speed", netem)
+            error = None
+            try:
+                speeds = repeat("speed", netem, SMALL_PACKETS.get(name, 0))
+            except RuntimeError as failure:
+                speeds, error = [0.0], str(failure).splitlines()[-1]
             median = statistics.median(speeds)
             normal = normal or median
             minimum = floor or share * normal
             ok = median >= minimum
             passed &= ok
             results.append({"case": name, "netem": netem, "mbits": speeds,
-                            "median": median, "minimum": minimum, "ok": ok})
+                            "median": median, "minimum": minimum, "error": error, "ok": ok})
             print(f"{'ok  ' if ok else 'FAIL'} {name:24} median {median:6.1f} Mbit/s, "
-                  f"minimum {minimum:5.1f}, runs {[round(s, 1) for s in speeds]}", flush=True)
+                  f"minimum {minimum:5.1f}, {error or f'runs {[round(s, 1) for s in speeds]}'}", flush=True)
         name, seconds, error = "8 MiB copy, exact data", [], None
         try:
             seconds = repeat("copy", COPY_NETWORK)

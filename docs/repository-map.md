@@ -217,10 +217,10 @@ one stream must keep a minimum speed. The last two are ignored by default.
 `make test-transport` runs all three with an optimized build, and the stream check
 a second time through the relay. CI does the same on Linux.
 
-On Linux, `make test-reordering` measures direct streams on simulated networks
-with jitter, reordering, and loss, and compares copied data. It needs `unshare`,
-`ip`, and `tc`, takes about two minutes, and is not part of CI.
-[scripts/check-reordering.py](../scripts/check-reordering.py) has the limits.
+On Linux, `make test-networks` measures direct streams on simulated networks
+with jitter, reordering, loss, and a small packet limit, and compares copied data.
+It needs `unshare`, `ip`, and `tc`, takes about two minutes, and is not part of CI.
+[scripts/check-networks.py](../scripts/check-networks.py) has the limits.
 
 ### Optional external interoperability
 
