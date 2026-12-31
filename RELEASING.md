@@ -45,9 +45,8 @@ The workflow field is a filename, without `.github/workflows/`. In
 The upload job requests a GitHub OIDC identity and exchanges it through
 [rust-lang/crates-io-auth-action](https://github.com/rust-lang/crates-io-auth-action)
 for a short-lived crates.io credential. Validation and dry runs do not request
-credentials. Registry setup is complete, but the OIDC exchange has not yet run.
-The first CI publication will exercise it; a successful dry run does not verify
-that exchange.
+credentials. Version `0.2.0` was the first release published this way. A successful dry run
+does not verify the OIDC exchange.
 
 ### Check publication without uploading
 

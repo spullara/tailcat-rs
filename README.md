@@ -475,8 +475,7 @@ Cargo, the Makefile, and the Nix flake build Rust. Tagged releases package the
 `ghcr.io/spullara/tailcat-rs`. A separate [crate publishing workflow](.github/workflows/publish-crate.yml)
 validates the Cargo package and uses GitHub OIDC trusted publishing for matching
 version tags. The trusted publisher is registered on crates.io. CI releases use short-lived credentials without
-a GitHub registry secret; the first CI publishing run will verify the OIDC
-exchange. Manual runs default to a dry run. See [RELEASING.md](RELEASING.md)
+a GitHub registry secret. Manual runs default to a dry run. See [RELEASING.md](RELEASING.md)
 for configuration and commands.
 
 ## Security and provenance
