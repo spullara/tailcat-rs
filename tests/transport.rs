@@ -4,13 +4,18 @@
 //! `cargo test --release --test transport -- --include-ignored --test-threads=1 --nocapture`
 //! Set `TS_DEBUG_ALWAYS_USE_DERP=1` to run the stream test through the relay.
 use std::{
+    net::SocketAddr,
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tailcat::{Client, Server, ServerConfig, TcpHandler};
+use tailcat::{
+    Client, Region, Server, ServerConfig, TcpHandler,
+    protocol::{DISCO_MAGIC, DerpMap, Node, pick_best_region},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    net::UdpSocket,
     process::Command,
     sync::mpsc,
     time::{sleep, timeout},
@@ -23,7 +28,7 @@ const FLOOD_ECHO_LIMIT: Duration = Duration::from_secs(20);
 const FLOOD_TIMER_LIMIT: Duration = Duration::from_millis(500);
 const MIN_GBITS: f64 = 1.0;
 
-async fn wait_for_direct_path(client: &Client) -> std::net::SocketAddr {
+async fn wait_for_direct_path(client: &Client) -> SocketAddr {
     timeout(Duration::from_secs(20), async {
         loop {
             let status = client.status().await.unwrap();
@@ -119,6 +124,101 @@ async fn exchange(client: DuplexStream, host: DuplexStream, caller: u8) {
         }
     };
     tokio::join!(upload, receive_upload, download, receive_download);
+}
+
+/// Answers STUN requests as strictly as Tailscale's relays, and says that every
+/// sender has the public address `mapped`. Returns its port.
+async fn start_strict_stun_server(mapped: SocketAddr) -> u16 {
+    fn is_complete(request: &[u8]) -> bool {
+        // Header, SOFTWARE "tailnode", and FINGERPRINT.
+        let mut crc = !0u32;
+        for byte in &request[..request.len().saturating_sub(8)] {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 * (crc & 1));
+            }
+        }
+        request.len() == 40
+            && request[..8] == [0, 1, 0, 20, 0x21, 0x12, 0xa4, 0x42]
+            && request[20..32] == *b"\x80\x22\x00\x08tailnode"
+            && request[32..36] == [0x80, 0x28, 0, 4]
+            && request[36..] == (!crc ^ 0x5354_554e).to_be_bytes()
+    }
+    let SocketAddr::V4(mapped) = mapped else {
+        panic!("the public address must be IPv4");
+    };
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut request = [0; 1500];
+        loop {
+            let (len, source) = socket.recv_from(&mut request).await.unwrap();
+            if !is_complete(&request[..len]) {
+                continue;
+            }
+            let mut response = vec![1, 1, 0, 12];
+            response.extend_from_slice(&request[4..20]);
+            response.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+            response.extend_from_slice(&(mapped.port() ^ 0x2112).to_be_bytes());
+            let ip = u32::from(*mapped.ip()) ^ 0x2112_a442;
+            response.extend_from_slice(&ip.to_be_bytes());
+            socket.send_to(&response, source).await.unwrap();
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn peers_try_the_public_address_from_stun() {
+    if std::env::var_os("TS_DEBUG_ALWAYS_USE_DERP").is_some() {
+        return;
+    }
+    let public = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stun_port = start_strict_stun_server(public.local_addr().unwrap()).await;
+    let (mut region, _relay) = tailcat::derp::start_local_relay().await.unwrap();
+    region.nodes[0].stun_port = stun_port.into();
+    let server = Server::start(ServerConfig {
+        region: Some(region),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let client = Client::connect(&server.tailcat_addr(), None, None)
+        .await
+        .unwrap();
+    // Only the STUN response contains this address, so a disco packet that arrives
+    // here shows that one side learned it, sent it, and the other side tried it.
+    let mut packet = [0; 1500];
+    let (len, _) = timeout(Duration::from_secs(20), public.recv_from(&mut packet))
+        .await
+        .expect("no peer tried the public address")
+        .unwrap();
+    assert!(packet[..len].starts_with(DISCO_MAGIC));
+    drop(client);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn region_choice_uses_stun_answers() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let answering = start_strict_stun_server("127.0.0.1:1".parse().unwrap()).await;
+    let region = |id, port: u16| Region {
+        region_id: id,
+        nodes: vec![Node {
+            ipv4: "127.0.0.1".into(),
+            stun_port: port.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let map = DerpMap {
+        regions: [
+            (1, region(1, silent.local_addr().unwrap().port())),
+            (2, region(2, answering)),
+        ]
+        .into(),
+    };
+    assert_eq!(pick_best_region(&map).await, Some(2));
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -955,6 +955,20 @@ pub async fn expand(ci: &mut ConnInfo, url: Option<&str>, is_server: bool) -> Re
     Ok(())
 }
 
+/// A STUN binding request. Tailscale's relays ignore requests without this
+/// SOFTWARE attribute and a FINGERPRINT at the end.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stun_request(transaction: &[u8; 12]) -> Vec<u8> {
+    let mut request = vec![0, 1, 0, 20, 0x21, 0x12, 0xa4, 0x42];
+    request.extend_from_slice(transaction);
+    request.extend_from_slice(b"\x80\x22\x00\x08tailnode");
+    let mut crc = flate2::Crc::new();
+    crc.update(&request);
+    request.extend_from_slice(&[0x80, 0x28, 0, 4]);
+    request.extend_from_slice(&(crc.sum() ^ 0x5354_554e).to_be_bytes());
+    request
+}
+
 /// Probe relay STUN servers concurrently; no privileged/raw sockets are required.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn pick_best_region(dm: &DerpMap) -> Option<i64> {
@@ -985,10 +999,7 @@ pub async fn pick_best_region(dm: &DerpMap) -> Option<i64> {
                     .find(SocketAddr::is_ipv4)
                     .ok_or_else(|| anyhow!("no IPv4 STUN address"))?;
                     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-                    let mut request = [0u8; 20];
-                    request[1] = 1;
-                    request[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
-                    OsRng.fill_bytes(&mut request[8..]);
+                    let request = stun_request(&rand::random());
                     let now = Instant::now();
                     socket.send_to(&request, target).await?;
                     let mut response = [0u8; 2048];

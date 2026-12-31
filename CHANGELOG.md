@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Requests for the public address (STUN) are now complete. Tailscale's relays
+  ignored the old requests, so machines behind different routers could stay on
+  the relay. New servers also chose a random relay region, and now choose the
+  nearest one.
+
 ## 0.2.0
 
 ### Before you upgrade

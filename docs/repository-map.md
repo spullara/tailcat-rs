@@ -213,8 +213,9 @@ surviving a completed close handshake. Binaries and examples are also compiled.
 
 [tests/transport.rs](../tests/transport.rs) checks the transport end to end:
 simultaneous streams must not stall, a UDP flood must not block other tasks, and
-one stream must keep a minimum speed. The last two are ignored by default.
-`make test-transport` runs all three with an optimized build, and the stream check
+one stream must keep a minimum speed. It also checks public address discovery with
+a STUN server that is as strict as Tailscale's. The flood and speed tests are ignored by default.
+`make test-transport` runs all of them with an optimized build, and the stream check
 a second time through the relay. CI does the same on Linux.
 
 On Linux, `make test-networks` measures direct streams on simulated networks

@@ -1586,8 +1586,7 @@ impl Actor {
         }
     }
     async fn send_stun(&self) {
-        let mut packet = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
-        packet.extend_from_slice(&self.stun_txid);
+        let packet = crate::protocol::stun_request(&self.stun_txid);
         for node in self.region.nodes.iter().take(3) {
             if node.stun_port < 0 {
                 continue;
