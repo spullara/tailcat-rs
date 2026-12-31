@@ -8,7 +8,7 @@ EXEEXT := .exe
 endif
 RUST_BIN := $(CURDIR)/target/debug/tailcat$(EXEEXT)
 
-.PHONY: build release test test-transport check interop interop-full interop-web web web-dist web-tools tidy
+.PHONY: build release test test-transport test-reordering check interop interop-full interop-web web web-dist web-tools tidy
 
 build: ## Build the native Rust CLI and web tools
 	$(CARGO) build --locked --all-features --bins
@@ -22,6 +22,9 @@ test: ## Run Rust unit and integration tests
 test-transport: ## Check for stream stalls, flood handling, and a minimum speed (optimized build)
 	$(CARGO) test --locked --release --test transport -- --include-ignored --test-threads=1 --nocapture
 	TS_DEBUG_ALWAYS_USE_DERP=1 $(CARGO) test --locked --release --test transport streams -- --nocapture
+
+test-reordering: release ## Measure direct streams with reordered and lost packets (Linux)
+	$(PYTHON) scripts/check-reordering.py
 
 check: ## Check formatting, compiler warnings, and lints
 	$(CARGO) fmt --all -- --check

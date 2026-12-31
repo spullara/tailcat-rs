@@ -20,6 +20,7 @@
 - TCP streams over a direct UDP path no longer stall for up to a minute.
 - Packet loss no longer causes waits of one second or more. A new loss recovery
   and congestion control layer works in the native and browser builds.
+- Packets that arrive out of order no longer make a direct stream slow.
 - A connection no longer hangs when the last segment is only partly accepted.
 - `serve perf` no longer stays busy after a client disappears.
 - A flood of junk UDP packets no longer blocks other tasks. Open streams survive
