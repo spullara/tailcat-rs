@@ -2,12 +2,18 @@
 
 ## 0.2.1
 
+### Before you upgrade
+
+- From 0.2.0: no changes are necessary.
+- From 0.1.0: upgrade clients first, or start the server with
+  `serve --psk=false`. See the notes for 0.2.0.
+
 ### Fixed
 
-- Requests for the public address (STUN) are now complete. Tailscale's relays
-  ignored the old requests, so machines behind different routers could stay on
-  the relay. New servers also chose a random relay region, and now choose the
-  nearest one.
+- Machines behind different routers can now connect directly. Before, they could
+  stay on the relay, because Tailscale's relays ignored incomplete requests for
+  the public address (STUN).
+- New servers choose the nearest relay region. Before, they chose a random one.
 
 ## 0.2.0
 
