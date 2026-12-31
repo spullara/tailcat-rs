@@ -5,7 +5,10 @@
 //! and otherwise waits at least a second to retransmit. A [`Sender`] sits between
 //! smoltcp and the tunnel and does this work instead. Loss detection follows QUIC
 //! (RFC 9002): each transmission has its own number, and one is lost if a later
-//! one arrives first. smoltcp still owns the connection, buffers, and flow control.
+//! one arrives first. On a path that changes the packet order, a transmission also
+//! gets extra time to arrive, as in RACK (RFC 8985), and a window reduction is
+//! undone if nothing was lost. smoltcp still owns the connection, buffers, and
+//! flow control.
 use smoltcp::wire::{Ipv6Packet, TcpOption, TcpPacket, TcpSeqNumber};
 use std::{collections::VecDeque, time::Duration};
 
@@ -16,11 +19,14 @@ const SEGMENT: usize = 1220;
 const INITIAL_WINDOW: usize = 10 * SEGMENT;
 const MIN_WINDOW: usize = 2 * SEGMENT;
 const MAX_WINDOW: usize = 4 << 20;
-/// Transmissions that must overtake another before it counts as lost.
+/// Transmissions that must overtake another before it counts as lost, until the
+/// path is known to change the packet order.
 const REORDER_PACKETS: u64 = 3;
 const MIN_REORDER_TIME: Duration = Duration::from_millis(2);
 /// How long a receiver may hold back an acknowledgement.
 const ACK_DELAY: Duration = Duration::from_millis(50);
+/// Wait at most one more round-trip time for late packets.
+const MAX_REORDERING: u32 = 4;
 const INITIAL_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -38,6 +44,8 @@ struct Segment {
     packet: Vec<u8>,
     state: State,
     retransmitted: bool,
+    /// Its loss made the window smaller, and it is not known if the loss was real.
+    suspect: bool,
 }
 impl Segment {
     fn len(&self) -> usize {
@@ -72,6 +80,13 @@ pub struct Sender {
     arrived: u64,
     /// Losses up to this transmission belong to one congestion event.
     recovery: u64,
+    /// The window and the end of slow start to restore if no suspect was lost.
+    undo: Option<(usize, usize)>,
+    /// How long to wait for late packets, in quarters of the round-trip time.
+    /// Zero until the path changes the packet order.
+    reordering: u32,
+    /// Raise `reordering` again only for transmissions after this one.
+    reordering_raised: u64,
     /// The smoothed round-trip time and its variation.
     rtt: Option<(Duration, Duration)>,
     latest_rtt: Duration,
@@ -97,6 +112,9 @@ impl Default for Sender {
             next_number: 1,
             arrived: 0,
             recovery: 0,
+            undo: None,
+            reordering: 0,
+            reordering_raised: 0,
             rtt: None,
             latest_rtt: Duration::ZERO,
             active_at: Duration::ZERO,
@@ -176,6 +194,7 @@ impl Sender {
             packet,
             state,
             retransmitted: false,
+            suspect: false,
         });
     }
 
@@ -224,15 +243,20 @@ impl Sender {
         let mut sample = None;
         let min_rtt = self.latest_rtt / 2;
         let (arrived, recovery) = (&mut self.arrived, self.recovery);
+        let (mut overtaken, mut found, mut repaired) = (false, false, false);
         let mut receive = |segment: &Segment| {
             progress |= segment.state != State::Received;
             let State::InFlight { number, at } = segment.state else {
+                found |= segment.suspect && segment.state == State::Lost;
                 return;
             };
             let elapsed = now.saturating_sub(at);
             if segment.retransmitted && elapsed < min_rtt {
+                found |= segment.suspect;
                 return; // More likely an earlier transmission.
             }
+            repaired |= segment.suspect;
+            overtaken |= !segment.retransmitted && number < before;
             if number > recovery {
                 grown += segment.len();
             }
@@ -258,6 +282,7 @@ impl Sender {
                 if segment.start >= left && segment.end <= right {
                     receive(segment);
                     segment.state = State::Received;
+                    segment.suspect = false;
                 }
             }
         }
@@ -273,6 +298,19 @@ impl Sender {
         if progress {
             self.timeouts = 0;
             self.active_at = now;
+        }
+        if overtaken && self.reordering == 0 || found && self.arrived > self.reordering_raised {
+            self.reordering = (self.reordering + 1).min(MAX_REORDERING);
+            self.reordering_raised = self.next_number - 1;
+        }
+        if repaired {
+            self.keep_reduction();
+        } else if found
+            && !self.segments.iter().any(|s| s.suspect)
+            && let Some((window, slow_start_end)) = self.undo.take()
+        {
+            self.window = self.window.max(window);
+            self.slow_start_end = slow_start_end;
         }
         if self.arrived > before {
             self.detect_losses(now);
@@ -303,6 +341,7 @@ impl Sender {
         if probe {
             self.timeouts += 1;
             if self.timeouts == 3 {
+                self.keep_reduction();
                 self.slow_start_end = (self.window / 2).max(MIN_WINDOW);
                 self.window = MIN_WINDOW;
             }
@@ -350,22 +389,34 @@ impl Sender {
 
     fn detect_losses(&mut self, now: Duration) {
         let rtt = self.rtt.map_or(self.latest_rtt, |(smoothed, _)| smoothed);
-        let patience = (rtt.max(self.latest_rtt) * 5 / 4).max(MIN_REORDER_TIME);
+        let rtt = rtt.max(self.latest_rtt);
+        let patience = rtt + (rtt / 4 * self.reordering.max(1)).max(MIN_REORDER_TIME);
         let mut congested = false;
         for segment in &mut self.segments {
             if let State::InFlight { number, at } = segment.state
                 && number < self.arrived
-                && (number + REORDER_PACKETS <= self.arrived || now.saturating_sub(at) >= patience)
+                && (self.reordering == 0 && number + REORDER_PACKETS <= self.arrived
+                    || now.saturating_sub(at) >= patience)
             {
                 segment.state = State::Lost;
+                segment.suspect = true;
                 congested |= number > self.recovery;
             }
         }
         if congested {
+            self.undo.get_or_insert((self.window, self.slow_start_end));
             self.recovery = self.next_number - 1;
             self.window = (self.window * 7 / 10).max(MIN_WINDOW);
             self.slow_start_end = self.window;
             self.growth = 0;
+        }
+    }
+
+    /// Something was really lost, so do not undo the last window reduction.
+    fn keep_reduction(&mut self) {
+        self.undo = None;
+        for segment in &mut self.segments {
+            segment.suspect = false;
         }
     }
 
