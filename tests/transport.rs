@@ -127,8 +127,9 @@ async fn exchange(client: DuplexStream, host: DuplexStream, caller: u8) {
 }
 
 /// Answers STUN requests as strictly as Tailscale's relays, and says that every
-/// sender has the public address `mapped`. Returns its port.
-async fn start_strict_stun_server(mapped: SocketAddr) -> u16 {
+/// sender has the public address `mapped`. Returns its port. A server with an IPv6
+/// socket reports an IPv4 sender as an IPv4-mapped IPv6 address.
+async fn start_strict_stun_server(mapped: SocketAddr, ipv6_socket: bool) -> u16 {
     fn is_complete(request: &[u8]) -> bool {
         // Header, SOFTWARE "tailnode", and FINGERPRINT.
         let mut crc = !0u32;
@@ -156,12 +157,17 @@ async fn start_strict_stun_server(mapped: SocketAddr) -> u16 {
             if !is_complete(&request[..len]) {
                 continue;
             }
-            let mut response = vec![1, 1, 0, 12];
+            let (family, ip) = if ipv6_socket {
+                (2, mapped.ip().to_ipv6_mapped().octets().to_vec())
+            } else {
+                (1, mapped.ip().octets().to_vec())
+            };
+            let size = 4 + ip.len() as u8;
+            let mut response = vec![1, 1, 0, 4 + size];
             response.extend_from_slice(&request[4..20]);
-            response.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+            response.extend_from_slice(&[0, 0x20, 0, size, 0, family]);
             response.extend_from_slice(&(mapped.port() ^ 0x2112).to_be_bytes());
-            let ip = u32::from(*mapped.ip()) ^ 0x2112_a442;
-            response.extend_from_slice(&ip.to_be_bytes());
+            response.extend(ip.iter().zip(&request[4..20]).map(|(a, b)| a ^ b));
             socket.send_to(&response, source).await.unwrap();
         }
     });
@@ -170,11 +176,20 @@ async fn start_strict_stun_server(mapped: SocketAddr) -> u16 {
 
 #[tokio::test]
 async fn peers_try_the_public_address_from_stun() {
+    peers_try_the_public_address(false).await;
+}
+
+#[tokio::test]
+async fn peers_try_the_public_address_from_stun_on_an_ipv6_socket() {
+    peers_try_the_public_address(true).await;
+}
+
+async fn peers_try_the_public_address(ipv6_socket: bool) {
     if std::env::var_os("TS_DEBUG_ALWAYS_USE_DERP").is_some() {
         return;
     }
     let public = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let stun_port = start_strict_stun_server(public.local_addr().unwrap()).await;
+    let stun_port = start_strict_stun_server(public.local_addr().unwrap(), ipv6_socket).await;
     let (mut region, _relay) = tailcat::derp::start_local_relay().await.unwrap();
     region.nodes[0].stun_port = stun_port.into();
     let server = Server::start(ServerConfig {
@@ -201,7 +216,7 @@ async fn peers_try_the_public_address_from_stun() {
 #[tokio::test]
 async fn region_choice_uses_stun_answers() {
     let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let answering = start_strict_stun_server("127.0.0.1:1".parse().unwrap()).await;
+    let answering = start_strict_stun_server("127.0.0.1:1".parse().unwrap(), false).await;
     let region = |id, port: u16| Region {
         region_id: id,
         nodes: vec![Node {

@@ -1810,6 +1810,15 @@ fn parse_stun(data: &[u8]) -> Option<SocketAddr> {
             let ip = Ipv4Addr::new(b[4] ^ 0x21, b[5] ^ 0x12, b[6] ^ 0xa4, b[7] ^ 0x42);
             return Some(SocketAddr::new(ip.into(), port));
         }
+        // Servers with an IPv6 socket report IPv4 clients as mapped addresses.
+        if kind == 0x20 && size >= 20 && b[1] == 2 {
+            let port = u16::from_be_bytes([b[2], b[3]]) ^ 0x2112;
+            let mut ip = [0; 16];
+            for (i, byte) in ip.iter_mut().enumerate() {
+                *byte = b[4 + i] ^ data[4 + i];
+            }
+            return Some(SocketAddr::new(Ipv6Addr::from(ip).to_canonical(), port));
+        }
         offset += (size + 3) & !3;
     }
     None

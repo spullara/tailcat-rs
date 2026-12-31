@@ -13,6 +13,8 @@
 - Machines behind different routers can now connect directly. Before, they could
   stay on the relay, because Tailscale's relays ignored incomplete requests for
   the public address (STUN).
+- This also works with STUN servers that have an IPv6 socket, such as Headscale's
+  embedded DERP server.
 - New servers choose the nearest relay region. Before, they chose a random one.
 
 ## 0.2.0
