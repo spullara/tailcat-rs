@@ -55,7 +55,7 @@ flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
 hickory-resolver = "0.24"
-hmac = "0.12"
+hmac = "0.13"
 libc = "0.2"
 ml-kem = { version = "0.3.8", features = ["hazmat", "zeroize"] }
 parking_lot = "0.12"
